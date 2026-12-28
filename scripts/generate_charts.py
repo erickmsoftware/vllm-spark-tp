@@ -124,9 +124,9 @@ def main() -> None:
         0.0,
         1.03,
         f"TP=2 4 KiB: {tp2_4k['uma_rdma_med_us']:.2f} vs {tp2_4k['nccl_med_us']:.2f} µs "
-        f"({tp2_4k['speedup_vs_nccl']:.2f}×)  ·  auto fallback to NCCL > 1 MiB",
+        f"({tp2_4k['speedup_vs_nccl']:.2f}×)  ·  NCCL fallback: >1 MiB (TP=3), >2 MiB (TP=2)",
         transform=ax1.transAxes,
-        fontsize=8.7,
+        fontsize=8.3,
         color=BLUE,
     )
     ax1.set_xticks(x1)
@@ -237,10 +237,10 @@ def main() -> None:
     ax2.text(
         0.0,
         1.03,
-        "Virtual head/MLP padding (no fork)  ·  argmax_match: "
-        f"{'4/4 (100%)' if all_argmax else 'partial'}",
+        "Virtual head/MLP padding (no fork)  ·  argmax: "
+        f"{'4/4' if all_argmax else 'partial'}  ·  ratios from raw µs",
         transform=ax2.transAxes,
-        fontsize=8.7,
+        fontsize=8.3,
         color=BLUE,
     )
     ax2.set_xticks(x2)

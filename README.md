@@ -60,7 +60,7 @@ From [`results/gb10_roce_tp2_bench.json`](results/gb10_roce_tp2_bench.json) (`gx
 | 20,480 | **23.73** (29.70) | 57.82 (60.54) | **2.44×** | `true` | `true` | `true` / `true` |
 | 65,536 | **48.34** (58.24) | 58.43 (68.83) | **1.21×** | `true` | `true` | `true` / `true` |
 | 163,840 | **72.80** (79.10) | 78.98 (89.57) | **1.09×** | `true` | `true` | `true` / `true` |
-| 1,048,576 | **240.82** (271.26) | 449.09 (498.08) | **1.87×** | `true` | `true` | `true` / `true` |
+| 1,048,576 | **240.82** (271.26) | 449.09 (498.08) | **1.86×** | `true` | `true` | `true` / `true` |
 | 4,194,304 | 823.30 (936.13) | **438.51** (456.58) | 0.53× | `true` | `true` | `true` / `true` |
 
 ### 2. `TP=3` Switchless Triangle RoCEv2 (`all_reduce`, `BF16` — 1-Hop Dual-Port Full-Mesh)
