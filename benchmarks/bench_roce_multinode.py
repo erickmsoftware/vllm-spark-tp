@@ -72,9 +72,7 @@ def _init_rdma_mesh(
     local_cidrs = discover_hca_ipv4_networks(active_hcas)
     all_cidrs: list[dict[str, str]] = [{} for _ in range(world_size)]
     dist.all_gather_object(all_cidrs, local_cidrs, group=cpu_group)
-    peer_hcas = match_peer_hcas_by_subnet(
-        rank, world_size, all_cidrs, fallback_hcas=active_hcas
-    )
+    peer_hcas = match_peer_hcas_by_subnet(rank, world_size, all_cidrs, fallback_hcas=active_hcas)
     gid_index = select_gid_index(hca_name=peer_hcas[0], default=3)
     pcores = detect_high_freq_cores()
     cpu_core = pcores[0] if pcores else -1
@@ -375,7 +373,11 @@ def _run_flex_layer_mode(
                     _ = F.linear(h, _kl)
                     _ = F.linear(h, _vl)
                     ao = F.scaled_dot_product_attention(q, _k, _v)
-                    ao = ao.transpose(1, 2).contiguous().view(_b, 1, _g.q_heads_per_rank * _g.head_dim)
+                    ao = (
+                        ao.transpose(1, 2)
+                        .contiguous()
+                        .view(_b, 1, _g.q_heads_per_rank * _g.head_dim)
+                    )
                     op = F.linear(ao, _ol).contiguous()
                     if backend == "uma":
                         mesh.all_reduce_into(op, _or)
@@ -541,7 +543,9 @@ def main() -> None:
     try:
         if args.mode == "collective":
             sizes = [int(s.strip()) for s in args.sizes.split(",") if s.strip()]
-            _run_collective_mode(rank, world_size, cpu_group, sizes, args.warmup, args.iters, args.out)
+            _run_collective_mode(
+                rank, world_size, cpu_group, sizes, args.warmup, args.iters, args.out
+            )
         else:
             _run_flex_layer_mode(rank, world_size, cpu_group, args.warmup, args.iters, args.out)
     finally:

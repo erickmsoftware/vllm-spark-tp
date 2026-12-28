@@ -22,7 +22,6 @@ from .topology import (
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_MAX_BYTES = 4 * 1024 * 1024
 _SUPPORTED_AR_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _SUPPORTED_AG_DTYPES = (
     torch.bfloat16,
@@ -34,10 +33,20 @@ _SUPPORTED_AG_DTYPES = (
 )
 
 
-def _max_bytes_from_env() -> int:
+def default_max_bytes_for_world_size(world_size: int) -> int:
+    """Return empirically tuned RoCEv2 crossover cap by world size.
+
+    Measured on 200G ConnectX-7 GB10 clusters:
+      - TP=2 point-to-point beats NCCL through ~1-2 MiB (2 MiB cap).
+      - TP=3 switchless triangle beats tuned NCCL through ~1 MiB (1 MiB cap).
+    """
+    return 2 * 1024 * 1024 if world_size == 2 else 1 * 1024 * 1024
+
+
+def _max_bytes_from_env(world_size: int = 3) -> int:
     raw = os.getenv("VLLM_SPARK_TP_RDMA_MAX_BYTES")
     if not raw:
-        return _DEFAULT_MAX_BYTES
+        return default_max_bytes_for_world_size(world_size)
     val = int(raw)
     # Round up to 64-byte alignment.
     return ((val + 63) // 64) * 64
@@ -63,7 +72,7 @@ class UmaRdmaCommunicator:
         self.rank = rank
         self.world_size = world_size
         self.device = device
-        self.max_bytes = max_bytes if max_bytes is not None else _max_bytes_from_env()
+        self.max_bytes = max_bytes if max_bytes is not None else _max_bytes_from_env(world_size)
         self.cpu_core = cpu_core
         self._handle = handle
         self.disabled = handle is None
@@ -128,7 +137,7 @@ class UmaRdmaCommunicator:
         pcores = detect_high_freq_cores()
         cpu_core = pcores[cpu_core_offset] if cpu_core_offset < len(pcores) else -1
         gid_index = select_gid_index(hca_name=peer_hcas[0], default=3)
-        slot_bytes = max_bytes if max_bytes is not None else _max_bytes_from_env()
+        slot_bytes = max_bytes if max_bytes is not None else _max_bytes_from_env(world_size)
 
         handle = ext.RdmaMeshHandle(rank, world_size, slot_bytes, peer_hcas, gid_index, cpu_core)
         local_meta = handle.local_metadata()

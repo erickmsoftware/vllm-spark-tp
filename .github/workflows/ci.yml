@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Create venv & install CPU test dependencies
+        run: |
+          uv venv --python 3.12
+          uv pip install --extra-index-url https://download.pytorch.org/whl/cpu torch pytest ruff
+      - name: Ruff lint & format check
+        run: |
+          .venv/bin/ruff check .
+          .venv/bin/ruff format --check .
+      - name: Run CPU unit tests
+        run: |
+          PYTHONPATH=. .venv/bin/pytest -v \
+            tests/test_flex_tp_geometry.py \
+            tests/test_vllm_plugin_hooks.py \
+            tests/test_ibverbs_abi.py \
+            tests/test_flex_tp_equivalence.py \
+            -k "not dlopen and not probe_uma_mr and not abi_header and not transformer_equivalence and not fp8_block_scale_flex_tp3"

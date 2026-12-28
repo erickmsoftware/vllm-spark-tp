@@ -12,6 +12,7 @@ from vllm_spark_tp.uma_rdma.native import ibverbs_available, list_rdma_hcas, pro
 from vllm_spark_tp.uma_rdma.topology import (
     detect_high_freq_cores,
     filter_hcas,
+    get_interface_ipv4_cidr,
     is_uma_cuda_device,
     match_peer_hcas_by_subnet,
     plan_peer_hcas,
@@ -127,6 +128,29 @@ def test_pcore_detection_and_topology_planners() -> None:
     assert filter_hcas(sample, require_active=True, nccl_ib_hca="") == ["rocep1s0f0", "rocep1s0f1"]
     assert filter_hcas(sample, require_active=True, nccl_ib_hca="^rocep1s0f1") == ["rocep1s0f0"]
     assert filter_hcas(sample, require_active=False, nccl_ib_hca="roceP2p1s0f0") == ["roceP2p1s0f0"]
+    # NCCL exact-match `=` and `^=` syntax.
+    sample_exact = [
+        {"name": "rocep1s0f0", "active_ports": 1},
+        {"name": "rocep1s0f0_extra", "active_ports": 1},
+        {"name": "rocep1s0f1", "active_ports": 1},
+    ]
+    assert filter_hcas(sample_exact, require_active=True, nccl_ib_hca="=rocep1s0f0,rocep1s0f1") == [
+        "rocep1s0f0",
+        "rocep1s0f1",
+    ]
+    assert filter_hcas(sample_exact, require_active=True, nccl_ib_hca="^=rocep1s0f1") == [
+        "rocep1s0f0",
+        "rocep1s0f0_extra",
+    ]
+
+
+def test_fcntl_interface_ipv4_cidr_loopback() -> None:
+    import sys
+
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Linux fcntl SIOCGIFADDR test")
+    assert get_interface_ipv4_cidr("lo") == "127.0.0.1/8"
+    assert get_interface_ipv4_cidr("nonexistent_if0") is None
 
 
 def test_rocev2_gid_autodetect_and_subnet_triangle_matching(tmp_path: Path) -> None:

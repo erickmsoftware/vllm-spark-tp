@@ -1,5 +1,7 @@
 # vllm-spark-tp
 
+[![CI](https://github.com/erickmsoftware/vllm-spark-tp/actions/workflows/ci.yml/badge.svg)](https://github.com/erickmsoftware/vllm-spark-tp/actions/workflows/ci.yml)
+
 Zero-copy **N-node (`TP=2/3/4`) ConnectX-7 UMA RDMA collectives** + **non-power-of-two Flex-TP (`TP=3/5/6/7`)** composable plugins for **vLLM** (with optional **SGLang** adapter) on **NVIDIA DGX Spark / GB10 (`SM121`)** and unified-memory Blackwell clusters.
 
 No custom vLLM fork required: both modules register through `vllm.general_plugins` and fall back cleanly when hardware requirements are not met.
@@ -154,17 +156,18 @@ uv run python benchmarks/bench_flex_tp_equiv.py --out results/gb10_flex_tp_equiv
 |---|---|---|
 | `VLLM_SPARK_TP_RDMA` | `1` | Enable `uma_rdma` `CudaCommunicator` hook |
 | `VLLM_SPARK_TP_FLEX` | `1` | Enable `flex_tp` `ModelConfig` & linear loader hooks |
-| `VLLM_SPARK_TP_RDMA_MAX_BYTES` | `4194304` | Max tensor bytes routed through `uma_rdma` |
+| `VLLM_SPARK_TP_RDMA_MAX_BYTES` | `2097152` (`TP=2`) / `1048576` (`TP>=3`) | Max tensor bytes routed through `uma_rdma` (matches RoCEv2 crossover) |
 | `VLLM_SPARK_TP_HCA_MAP` | unset | Explicit per-rank peer HCA map (`0:hcaA,hcaB;1:hcaC,hcaD;2:hcaE,hcaF`) |
-| `NCCL_IB_HCA` / `NCCL_IB_GID_INDEX` | unset / `0` | Standard allow/deny HCA filter and RoCE GID index |
+| `NCCL_IB_HCA` / `NCCL_IB_GID_INDEX` | unset / auto (`3`) | Standard allow/deny/`=`-exact HCA filter and RoCEv2 IPv4 GID index |
+| `VLLM_SPARK_TP_SINGLE_CTA_BYTES` | `16384` | Single-CTA vs multi-CTA dispatch threshold for `uma_rdma` kernels |
 | `VLLM_SPARK_TP_CUDA_ARCH` | auto | Override CUDA arch flag (defaults to detected `sm_XXa`) |
 
 ---
 
 ## Roadmap
 
-1. Multi-node 200G ConnectX-7 RoCE benchmarks (`TP=2` dual-rail, `TP=3` switchless triangle vs. `PyNccl` & `PP=3`).
-2. Tune `kSingleCtaThresholdBytes` (`16 KiB` / `32 KiB`) and multi-rail striping for `N=2` large payloads.
+1. ~~Multi-node 200G ConnectX-7 RoCE benchmarks (`TP=2`, `TP=3` switchless triangle vs. tuned NCCL & `PP=3`).~~ *(Done — see results above.)*
+2. Multi-rail striping for `N=2` large payloads (`> 1 MiB`).
 3. End-to-end `vllm serve` FP8 / NVFP4 checkpoint loading tests under `flex_tp`.
 
 ---

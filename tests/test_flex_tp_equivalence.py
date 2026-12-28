@@ -146,3 +146,79 @@ def test_fp8_block_scale_padding_uses_ones() -> None:
     assert torch.equal(padded[:2, :3], scale)
     assert float(padded[2, :].min()) == 1.0
     assert float(padded[:, 3].min()) == 1.0
+
+
+def test_fp8_block_scale_flex_tp3_forward_equivalence() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("Requires CUDA GPU")
+    if not hasattr(torch, "float8_e4m3fn"):
+        pytest.skip("Requires float8_e4m3fn support")
+
+    def _dequant_block128(w_fp8: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+        rows, cols = w_fp8.shape
+        out = w_fp8.float()
+        bs = 128
+        for rb in range((rows + bs - 1) // bs):
+            r0, r1 = rb * bs, min((rb + 1) * bs, rows)
+            for cb in range((cols + bs - 1) // bs):
+                c0, c1 = cb * bs, min((cb + 1) * bs, cols)
+                out[r0:r1, c0:c1] *= scale[rb, cb]
+        return out
+
+    geom = compute_flex_tp_geometry(
+        num_q_heads=32,
+        num_kv_heads=8,
+        head_dim=16,
+        intermediate_size=1024,
+        tp_size=3,
+        quant_block_size=128,
+    )
+    hidden = 256
+    real_o_cols = geom.num_q_heads * geom.head_dim  # 512
+    pad_o_cols = geom.padded_q_heads * geom.head_dim  # 576
+    bs = 128
+    gen = torch.Generator(device="cuda").manual_seed(2026)
+
+    # FP8 weight + block scales for o_proj and down_proj.
+    for real_cols, pad_cols in [
+        (real_o_cols, pad_o_cols),
+        (geom.intermediate_size, geom.padded_intermediate_size),
+    ]:
+        w_f32 = torch.randn(hidden, real_cols, generator=gen, device="cuda") * 0.25
+        w_fp8 = w_f32.to(torch.float8_e4m3fn)
+        scale = (
+            torch.rand(
+                (hidden + bs - 1) // bs,
+                (real_cols + bs - 1) // bs,
+                generator=gen,
+                device="cuda",
+                dtype=torch.float32,
+            )
+            + 0.25
+        )
+        # Zero-pad FP8 weights and pad scales with 1.0 (never 0.0 / NaN).
+        w_pad = torch.zeros(hidden, pad_cols, device="cuda", dtype=torch.float8_e4m3fn)
+        w_pad[:, :real_cols] = w_fp8
+        s_pad = pad_fp8_block_scale(
+            scale,
+            real_rows=hidden,
+            padded_rows=hidden,
+            real_cols=real_cols,
+            padded_cols=pad_cols,
+            block_size=bs,
+        )
+        x = torch.randn(4, real_cols, generator=gen, device="cuda", dtype=torch.float32)
+        x_pad = torch.zeros(4, pad_cols, device="cuda", dtype=torch.float32)
+        x_pad[:, :real_cols] = x
+
+        ref = torch.nn.functional.linear(x, _dequant_block128(w_fp8, scale))
+        w_deq_pad = _dequant_block128(w_pad, s_pad)
+        assert not bool(torch.isnan(w_deq_pad).any())
+
+        shard_cols = pad_cols // 3
+        acc = torch.zeros_like(ref)
+        for r in range(3):
+            c0, c1 = r * shard_cols, (r + 1) * shard_cols
+            acc = acc + torch.nn.functional.linear(x_pad[:, c0:c1], w_deq_pad[:, c0:c1])
+        max_diff = float((acc - ref).abs().max())
+        assert max_diff < 1e-4, f"FP8 flex_tp3 max_diff={max_diff}"

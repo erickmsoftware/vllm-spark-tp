@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import fcntl
 import ipaddress
 import os
+import socket
+import struct
 import subprocess
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+
+_SIOCGIFADDR = 0x8915
+_SIOCGIFNETMASK = 0x891B
 
 
 def is_uma_cuda_device(device_index: int = 0) -> bool:
@@ -54,14 +61,19 @@ def filter_hcas(
     require_active: bool = True,
     nccl_ib_hca: str | None = None,
 ) -> list[str]:
-    """Filter discovered RDMA HCAs, honoring NCCL_IB_HCA allow/deny syntax."""
+    """Filter discovered RDMA HCAs, honoring NCCL_IB_HCA (= exact, ^ exclude) syntax."""
     spec = nccl_ib_hca if nccl_ib_hca is not None else os.getenv("NCCL_IB_HCA", "")
     spec = spec.strip()
     exclude = spec.startswith("^")
+    if exclude:
+        spec = spec[1:]
+    exact_match = spec.startswith("=")
+    if exact_match:
+        spec = spec[1:]
+
     names_filter: list[str] = []
     if spec:
-        raw = spec[1:] if exclude else spec
-        for tok in raw.split(","):
+        for tok in spec.split(","):
             name = tok.strip().split(":", 1)[0].strip()
             if name:
                 names_filter.append(name)
@@ -74,7 +86,10 @@ def filter_hcas(
         if require_active and int(hca.get("active_ports", 0)) <= 0:
             continue
         if names_filter:
-            matched = any(name == pat or name.startswith(pat) for pat in names_filter)
+            if exact_match:
+                matched = any(name == pat for pat in names_filter)
+            else:
+                matched = any(name == pat or name.startswith(pat) for pat in names_filter)
             if (exclude and matched) or (not exclude and not matched):
                 continue
         selected.append(name)
@@ -121,12 +136,28 @@ def select_gid_index(
     return default
 
 
+def get_interface_ipv4_cidr(netdev: str) -> str | None:
+    """Return IPv4 CIDR (e.g. '10.10.52.2/30') via Linux fcntl ioctl (no iproute2 needed)."""
+    if not sys.platform.startswith("linux") or not netdev:
+        return None
+    ifreq = struct.pack("256s", netdev.encode("ascii")[:15])
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            addr_res = fcntl.ioctl(sock.fileno(), _SIOCGIFADDR, ifreq)
+            mask_res = fcntl.ioctl(sock.fileno(), _SIOCGIFNETMASK, ifreq)
+        ip = socket.inet_ntoa(addr_res[20:24])
+        mask = socket.inet_ntoa(mask_res[20:24])
+        return str(ipaddress.IPv4Interface(f"{ip}/{mask}"))
+    except OSError:
+        return None
+
+
 def discover_hca_ipv4_networks(
     hcas: Sequence[str],
     *,
     sysfs_ib_root: str | Path = "/sys/class/infiniband",
 ) -> dict[str, str]:
-    """Map each HCA name to its IPv4 CIDR (e.g. '10.10.52.2/30') via sysfs + iproute2."""
+    """Map each HCA name to its IPv4 CIDR via pure-Python ioctl, falling back to iproute2."""
     out: dict[str, str] = {}
     for hca in hcas:
         ndev_file = Path(sysfs_ib_root) / hca / "ports" / "1" / "gid_attrs" / "ndevs" / "0"
@@ -137,6 +168,10 @@ def discover_hca_ipv4_networks(
         except OSError:
             continue
         if not netdev:
+            continue
+        cidr = get_interface_ipv4_cidr(netdev)
+        if cidr is not None:
+            out[hca] = cidr
             continue
         try:
             proc = subprocess.run(
@@ -175,8 +210,7 @@ def match_peer_hcas_by_subnet(
             return override
 
     local_nets = {
-        hca: ipaddress.IPv4Interface(cidr).network
-        for hca, cidr in all_rank_hca_cidrs[rank].items()
+        hca: ipaddress.IPv4Interface(cidr).network for hca, cidr in all_rank_hca_cidrs[rank].items()
     }
     chosen: list[str] = []
     local_names = list(all_rank_hca_cidrs[rank].keys()) or list(fallback_hcas or [])
