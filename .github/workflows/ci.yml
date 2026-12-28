@@ -13,9 +13,8 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-      - name: Create venv & install CPU test dependencies
+      - name: Install CPU test dependencies
         run: |
-          uv venv --python 3.12
           uv pip install --extra-index-url https://download.pytorch.org/whl/cpu torch pytest ruff
       - name: Ruff lint & format check
         run: |
