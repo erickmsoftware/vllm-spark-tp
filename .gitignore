@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+uv.lock
+.pytest_cache/
+.ruff_cache/
+
+# C++/CUDA build artifacts
+*.so
+*.o
+*.a
+*.cubin
+*.ptx
+.ninja_*
+ninja.log
+build.ninja
+
+# OS / editor
+.DS_Store
+*.swp
+*~

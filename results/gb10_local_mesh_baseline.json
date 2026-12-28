@@ -1,0 +1,193 @@
+{
+  "timestamp_utc": "2026-12-28T10:28:36.629325+00:00",
+  "mode": "single_node_local_mesh_cuda_graph",
+  "device": "NVIDIA GB10",
+  "cc": "12.1",
+  "is_integrated": true,
+  "torch_version": "2.14.1+cu130",
+  "cuda_version": "13.0",
+  "ibverbs_available": true,
+  "discovered_hcas": [
+    "rocep1s0f0",
+    "rocep1s0f1",
+    "roceP2p1s0f0",
+    "roceP2p1s0f1"
+  ],
+  "mlx5_uma_mr_probe": {
+    "hca_name": "rocep1s0f0",
+    "ok": true,
+    "qp_num": 302,
+    "max_inline_data": 316,
+    "lkey": 23301,
+    "rkey": 23301,
+    "relaxed_ordering": true,
+    "qp_created": true
+  },
+  "all_reduce_cuda_graph": [
+    {
+      "world_size": 2,
+      "bytes": 4096,
+      "dtype": "bfloat16",
+      "median_us": 12.53,
+      "p95_us": 13.66,
+      "sync_wall_mean_us": 18.09,
+      "matches_fp32_ref": true,
+      "rank_0ulp_identical": true,
+      "sha256_prefix": "ed1bff8ee4743865"
+    },
+    {
+      "world_size": 2,
+      "bytes": 20480,
+      "dtype": "bfloat16",
+      "median_us": 27.87,
+      "p95_us": 29.6,
+      "sync_wall_mean_us": 32.85,
+      "matches_fp32_ref": true,
+      "rank_0ulp_identical": true,
+      "sha256_prefix": "ddb6d4dc9e38a481"
+    },
+    {
+      "world_size": 2,
+      "bytes": 65536,
+      "dtype": "bfloat16",
+      "median_us": 68.67,
+      "p95_us": 68.99,
+      "sync_wall_mean_us": 73.18,
+      "matches_fp32_ref": true,
+      "rank_0ulp_identical": true,
+      "sha256_prefix": "8aee80a512044dad"
+    },
+    {
+      "world_size": 2,
+      "bytes": 163840,
+      "dtype": "bfloat16",
+      "median_us": 49.79,
+      "p95_us": 51.65,
+      "sync_wall_mean_us": 54.03,
+      "matches_fp32_ref": true,
+      "rank_0ulp_identical": true,
+      "sha256_prefix": "08a993290a2cd721"
+    },
+    {
+      "world_size": 2,
+      "bytes": 1048576,
+      "dtype": "bfloat16",
+      "median_us": 177.57,
+      "p95_us": 185.54,
+      "sync_wall_mean_us": 217.92,
+      "matches_fp32_ref": true,
+      "rank_0ulp_identical": true,
+      "sha256_prefix": "fe7cdf2830d8fac8"
+    },
+    {
+      "world_size": 3,
+      "bytes": 4096,
+      "dtype": "bfloat16",
+      "median_us": 16.34,
+      "p95_us": 18.14,
+      "sync_wall_mean_us": 21.31,
+      "matches_fp32_ref": true,
+      "rank_0ulp_identical": true,
+      "sha256_prefix": "8f7f4bc34e504e73"
+    },
+    {
+      "world_size": 3,
+      "bytes": 20480,
+      "dtype": "bfloat16",
+      "median_us": 31.7,
+      "p95_us": 32.32,
+      "sync_wall_mean_us": 35.72,
+      "matches_fp32_ref": true,
+      "rank_0ulp_identical": true,
+      "sha256_prefix": "9086af16fba8d21c"
+    },
+    {
+      "world_size": 3,
+      "bytes": 65536,
+      "dtype": "bfloat16",
+      "median_us": 70.91,
+      "p95_us": 72.96,
+      "sync_wall_mean_us": 76.3,
+      "matches_fp32_ref": true,
+      "rank_0ulp_identical": true,
+      "sha256_prefix": "77970c6a7c97e29c"
+    },
+    {
+      "world_size": 3,
+      "bytes": 163840,
+      "dtype": "bfloat16",
+      "median_us": 59.42,
+      "p95_us": 62.18,
+      "sync_wall_mean_us": 66.78,
+      "matches_fp32_ref": true,
+      "rank_0ulp_identical": true,
+      "sha256_prefix": "972fbd1855c8feec"
+    },
+    {
+      "world_size": 3,
+      "bytes": 1048576,
+      "dtype": "bfloat16",
+      "median_us": 269.94,
+      "p95_us": 283.84,
+      "sync_wall_mean_us": 279.93,
+      "matches_fp32_ref": true,
+      "rank_0ulp_identical": true,
+      "sha256_prefix": "1d75adf4ff0445e0"
+    },
+    {
+      "world_size": 4,
+      "bytes": 4096,
+      "dtype": "bfloat16",
+      "median_us": 22.72,
+      "p95_us": 24.54,
+      "sync_wall_mean_us": 23.46,
+      "matches_fp32_ref": true,
+      "rank_0ulp_identical": true,
+      "sha256_prefix": "9ad663cf75e24217"
+    },
+    {
+      "world_size": 4,
+      "bytes": 20480,
+      "dtype": "bfloat16",
+      "median_us": 38.19,
+      "p95_us": 40.19,
+      "sync_wall_mean_us": 40.26,
+      "matches_fp32_ref": true,
+      "rank_0ulp_identical": true,
+      "sha256_prefix": "c780018c8205b221"
+    },
+    {
+      "world_size": 4,
+      "bytes": 65536,
+      "dtype": "bfloat16",
+      "median_us": 79.42,
+      "p95_us": 81.15,
+      "sync_wall_mean_us": 81.72,
+      "matches_fp32_ref": true,
+      "rank_0ulp_identical": true,
+      "sha256_prefix": "997c34462b030654"
+    },
+    {
+      "world_size": 4,
+      "bytes": 163840,
+      "dtype": "bfloat16",
+      "median_us": 72.53,
+      "p95_us": 75.71,
+      "sync_wall_mean_us": 74.97,
+      "matches_fp32_ref": true,
+      "rank_0ulp_identical": true,
+      "sha256_prefix": "5091fb8cd5a6c7c0"
+    },
+    {
+      "world_size": 4,
+      "bytes": 1048576,
+      "dtype": "bfloat16",
+      "median_us": 359.7,
+      "p95_us": 411.78,
+      "sync_wall_mean_us": 356.58,
+      "matches_fp32_ref": true,
+      "rank_0ulp_identical": true,
+      "sha256_prefix": "454d02547b308c80"
+    }
+  ]
+}

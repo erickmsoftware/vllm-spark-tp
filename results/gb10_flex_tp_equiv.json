@@ -1,0 +1,139 @@
+{
+  "timestamp_utc": "2026-12-28T10:28:38.976826+00:00",
+  "device": "NVIDIA GB10",
+  "cc": "12.1",
+  "torch_version": "2.14.1+cu130",
+  "cuda_version": "13.0",
+  "cases": [
+    {
+      "model_geometry": "Llama-3-8B (32/8)",
+      "tp_size": 3,
+      "quant_block_size": 128,
+      "num_q_heads": 32,
+      "padded_q_heads": 36,
+      "q_overhead_pct": 12.5,
+      "num_kv_heads": 8,
+      "kv_dup_factor": 1,
+      "padded_kv_heads": 9,
+      "kv_overhead_pct": 12.5,
+      "intermediate_size": 14336,
+      "padded_intermediate_size": 14592,
+      "mlp_overhead_pct": 1.79,
+      "used_uma_rdma_mesh": true,
+      "equivalence": {
+        "fp32": {
+          "max_abs_diff": 1.3e-06,
+          "argmax_match": true
+        },
+        "bf16": {
+          "max_abs_diff": 0.03125,
+          "argmax_match": true
+        }
+      }
+    },
+    {
+      "model_geometry": "Llama-3-70B (64/8)",
+      "tp_size": 3,
+      "quant_block_size": 128,
+      "num_q_heads": 64,
+      "padded_q_heads": 72,
+      "q_overhead_pct": 12.5,
+      "num_kv_heads": 8,
+      "kv_dup_factor": 1,
+      "padded_kv_heads": 9,
+      "kv_overhead_pct": 12.5,
+      "intermediate_size": 28672,
+      "padded_intermediate_size": 28800,
+      "mlp_overhead_pct": 0.45,
+      "used_uma_rdma_mesh": true,
+      "equivalence": {
+        "fp32": {
+          "max_abs_diff": 1.8e-06,
+          "argmax_match": true
+        },
+        "bf16": {
+          "max_abs_diff": 0.03125,
+          "argmax_match": true
+        }
+      }
+    },
+    {
+      "model_geometry": "Qwen3-235B-style (64/4, QK-Norm)",
+      "tp_size": 3,
+      "quant_block_size": 128,
+      "num_q_heads": 64,
+      "padded_q_heads": 72,
+      "q_overhead_pct": 12.5,
+      "num_kv_heads": 4,
+      "kv_dup_factor": 2,
+      "padded_kv_heads": 9,
+      "kv_overhead_pct": 125.0,
+      "intermediate_size": 4096,
+      "padded_intermediate_size": 4224,
+      "mlp_overhead_pct": 3.12,
+      "used_uma_rdma_mesh": true,
+      "equivalence": {
+        "fp32": {
+          "max_abs_diff": 1.4e-06,
+          "argmax_match": true
+        },
+        "bf16": {
+          "max_abs_diff": 0.03125,
+          "argmax_match": true
+        }
+      }
+    },
+    {
+      "model_geometry": "Qwen2-7B (28/4)",
+      "tp_size": 3,
+      "quant_block_size": 128,
+      "num_q_heads": 28,
+      "padded_q_heads": 42,
+      "q_overhead_pct": 50.0,
+      "num_kv_heads": 4,
+      "kv_dup_factor": 1,
+      "padded_kv_heads": 6,
+      "kv_overhead_pct": 50.0,
+      "intermediate_size": 18944,
+      "padded_intermediate_size": 19200,
+      "mlp_overhead_pct": 1.35,
+      "used_uma_rdma_mesh": true,
+      "equivalence": {
+        "fp32": {
+          "max_abs_diff": 1.2e-06,
+          "argmax_match": true
+        },
+        "bf16": {
+          "max_abs_diff": 0.03125,
+          "argmax_match": true
+        }
+      }
+    },
+    {
+      "model_geometry": "Llama-3-8B (32/8, TP=6)",
+      "tp_size": 6,
+      "quant_block_size": 128,
+      "num_q_heads": 32,
+      "padded_q_heads": 36,
+      "q_overhead_pct": 12.5,
+      "num_kv_heads": 8,
+      "kv_dup_factor": 2,
+      "padded_kv_heads": 18,
+      "kv_overhead_pct": 125.0,
+      "intermediate_size": 2048,
+      "padded_intermediate_size": 2304,
+      "mlp_overhead_pct": 12.5,
+      "used_uma_rdma_mesh": false,
+      "equivalence": {
+        "fp32": {
+          "max_abs_diff": 5e-07,
+          "argmax_match": true
+        },
+        "bf16": {
+          "max_abs_diff": 0.015625,
+          "argmax_match": true
+        }
+      }
+    }
+  ]
+}

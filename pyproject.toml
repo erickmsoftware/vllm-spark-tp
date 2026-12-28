@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-spark-tp"
+version = "0.1.0"
+description = "Zero-copy N-node (TP=2/3/4) ConnectX-7 UMA RDMA collectives + non-power-of-two Flex-TP (TP=3/5/6/7) plugins for vLLM on Blackwell GB10 (SM121)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+authors = [{ name = "Erick Murillo" }]
+keywords = ["vllm", "sglang", "gb10", "sm121", "rdma", "roce", "tensor-parallelism", "cuda"]
+dependencies = [
+    "torch>=2.4",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[project.entry-points."vllm.general_plugins"]
+spark_tp = "vllm_spark_tp.plugin:register"
+
+[project.urls]
+Repository = "https://github.com/erickmsoftware/vllm-spark-tp"
+Discussions = "https://github.com/erickmsoftware/erickmsoftware/discussions"
+
+[tool.setuptools.packages.find]
+include = ["vllm_spark_tp*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

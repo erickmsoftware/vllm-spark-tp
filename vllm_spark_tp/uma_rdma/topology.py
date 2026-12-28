@@ -1,0 +1,140 @@
+"""Hardware topology discovery for Grace-Blackwell (GB10/SM121) UMA RoCE meshes."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+
+def is_uma_cuda_device(device_index: int = 0) -> bool:
+    """Return True if the CUDA device shares coherent unified memory with the CPU."""
+    import torch
+
+    if not torch.cuda.is_available():
+        return False
+    props = torch.cuda.get_device_properties(device_index)
+    return bool(getattr(props, "is_integrated", False))
+
+
+def detect_high_freq_cores(sysfs_cpu_root: str | Path = "/sys/devices/system/cpu") -> list[int]:
+    """Return online CPU IDs sorted by descending max clock (P-cores first).
+
+    On NVIDIA GB10 (20 cores), Cortex-X925 cores (3900 MHz) rank ahead of
+    Cortex-A725 cores (2808 MHz), breaking ties by descending CPU index so
+    proxy threads default to cores 19, 18, 17, ...
+    """
+    root = Path(sysfs_cpu_root)
+    if not root.exists():
+        return []
+    entries: list[tuple[int, int]] = []
+    for cpu_dir in root.glob("cpu[0-9]*"):
+        suffix = cpu_dir.name[3:]
+        if not suffix.isdigit():
+            continue
+        cpu_id = int(suffix)
+        freq_file = cpu_dir / "cpufreq" / "cpuinfo_max_freq"
+        try:
+            max_khz = int(freq_file.read_text().strip())
+        except OSError:
+            max_khz = 0
+        except ValueError:
+            max_khz = 0
+        entries.append((max_khz, cpu_id))
+    entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [cpu_id for _, cpu_id in entries]
+
+
+def filter_hcas(
+    hcas: Sequence[dict[str, Any]],
+    *,
+    require_active: bool = True,
+    nccl_ib_hca: str | None = None,
+) -> list[str]:
+    """Filter discovered RDMA HCAs, honoring NCCL_IB_HCA allow/deny syntax."""
+    spec = nccl_ib_hca if nccl_ib_hca is not None else os.getenv("NCCL_IB_HCA", "")
+    spec = spec.strip()
+    exclude = spec.startswith("^")
+    names_filter: list[str] = []
+    if spec:
+        raw = spec[1:] if exclude else spec
+        for tok in raw.split(","):
+            name = tok.strip().split(":", 1)[0].strip()
+            if name:
+                names_filter.append(name)
+
+    selected: list[str] = []
+    for hca in hcas:
+        name = str(hca.get("name", ""))
+        if not name:
+            continue
+        if require_active and int(hca.get("active_ports", 0)) <= 0:
+            continue
+        if names_filter:
+            matched = any(name == pat or name.startswith(pat) for pat in names_filter)
+            if (exclude and matched) or (not exclude and not matched):
+                continue
+        selected.append(name)
+    return selected
+
+
+def select_gid_index(default: int = 0) -> int:
+    raw = os.getenv("NCCL_IB_GID_INDEX")
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(0, int(raw.strip()))
+    except ValueError:
+        return default
+
+
+def parse_hca_map_override(rank: int, world_size: int) -> list[str] | None:
+    """Parse VLLM_SPARK_TP_HCA_MAP='0:hcaA,hcaB;1:hcaC,hcaD;2:hcaE,hcaF'."""
+    raw = os.getenv("VLLM_SPARK_TP_HCA_MAP", "").strip()
+    if not raw:
+        return None
+    mapping: dict[int, list[str]] = {}
+    for entry in raw.split(";"):
+        entry = entry.strip()
+        if not entry or ":" not in entry:
+            continue
+        r_str, h_str = entry.split(":", 1)
+        mapping[int(r_str.strip())] = [h.strip() for h in h_str.split(",") if h.strip()]
+    hcas = mapping.get(rank)
+    if hcas is None or len(hcas) < world_size - 1:
+        return None
+    return hcas[: world_size - 1]
+
+
+def plan_peer_hcas(
+    rank: int,
+    world_size: int,
+    available_hcas: Sequence[str],
+    *,
+    use_override: bool = True,
+) -> list[str]:
+    """Assign one HCA per peer rank in ascending peer-rank order.
+
+    Topology patterns:
+      - N=2: uses the primary active HCA (dual-rail striping supported via
+        override/extension when 2 ports are active on the same peer).
+      - N=3 (switchless triangle): assigns distinct direct ConnectX-7 ports to
+        peer (rank+1)%3 and peer (rank+2)%3 so both 1-hop RDMA_WRITE_WITH_IMM
+        transfers fire simultaneously with zero switch hops.
+      - N=4: round-robins across active HCAs for all 3 peers.
+    """
+    if world_size < 2 or world_size > 4:
+        raise ValueError(f"world_size must be in [2, 4], got {world_size}")
+    if use_override:
+        override = parse_hca_map_override(rank, world_size)
+        if override is not None:
+            return override
+    if not available_hcas:
+        raise ValueError("No active RDMA HCAs available for peer mapping")
+
+    num_peers = world_size - 1
+    if world_size == 3 and len(available_hcas) >= 2:
+        # Distinct direct port per peer on a switchless 3-node triangle.
+        return [available_hcas[i] for i in range(num_peers)]
+    return [available_hcas[i % len(available_hcas)] for i in range(num_peers)]
