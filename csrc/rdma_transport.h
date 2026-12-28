@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -444,8 +445,34 @@ class RdmaMeshTransport {
     uint32_t max_inline = 256;
     uint32_t remote_rkey = 0;
     uint64_t remote_recv_addr = 0;
+    int send_inflight = 0;
     bool relaxed_ordering = false;
   };
+
+  void drain_cq(PeerLink& l, uint32_t* slot_arrived, int max_poll = 8) {
+    ibv::SparkIbvWc wcs[8];
+    if (max_poll > 8) max_poll = 8;
+    int n = ibv::LibIbverbs::poll_cq(l.cq, max_poll, wcs, l.ctx);
+    for (int i = 0; i < n; ++i) {
+      if (wcs[i].status != ibv::kWcSuccess) {
+        std::fprintf(stderr,
+                     "[uma_rdma] WC error rank=%d peer=%d status=%d vendor_err=0x%x opcode=%d\n",
+                     rank_, l.peer_rank, wcs[i].status, wcs[i].vendor_err, wcs[i].opcode);
+        error_msg_ = "RDMA WC error status=" + std::to_string(wcs[i].status) +
+                     " peer=" + std::to_string(l.peer_rank);
+        error_.store(true, std::memory_order_release);
+        continue;
+      }
+      if (wcs[i].opcode == ibv::kWcRdmaWrite) {
+        if (l.send_inflight > 0) --l.send_inflight;
+      } else if (wcs[i].opcode == ibv::kWcRecvRdmaWithImm) {
+        uint32_t imm = __builtin_bswap32(wcs[i].imm_data);
+        uint32_t s = (imm >> 4) & kSlotMask;
+        slot_arrived[s] += 1u;
+        post_empty_recv(l);
+      }
+    }
+  }
 
   void post_empty_recv(PeerLink& l) {
     ibv::SparkIbvRecvWr rwr{};
@@ -455,7 +482,14 @@ class RdmaMeshTransport {
     ibv::LibIbverbs::post_recv(l.qp, &rwr, &bad);
   }
 
-  void post_write_imm(PeerLink& l, uint64_t slot, uint64_t nbytes) {
+  void post_write_imm(PeerLink& l, uint64_t slot, uint64_t nbytes, uint32_t* slot_arrived) {
+    while (!stop_.load(std::memory_order_relaxed) &&
+           !error_.load(std::memory_order_acquire) &&
+           l.send_inflight >= 32) {
+      drain_cq(l, slot_arrived);
+    }
+    if (error_.load(std::memory_order_acquire)) return;
+
     ibv::SparkIbvSge sge{};
     sge.addr = reinterpret_cast<uint64_t>(send_host_ + slot * slot_bytes_);
     sge.length = static_cast<uint32_t>(nbytes);
@@ -479,8 +513,11 @@ class RdmaMeshTransport {
 
     ibv::SparkIbvSendWr* bad = nullptr;
     if (ibv::LibIbverbs::post_send(l.qp, &wr, &bad) != 0) {
-      throw std::runtime_error("ibv_post_send failed for peer " + std::to_string(l.peer_rank));
+      error_msg_ = "ibv_post_send failed for peer " + std::to_string(l.peer_rank);
+      error_.store(true, std::memory_order_release);
+      return;
     }
+    ++l.send_inflight;
   }
 
   void proxy_loop() {
@@ -492,54 +529,42 @@ class RdmaMeshTransport {
     const uint32_t need = static_cast<uint32_t>(links_.size());
 
     while (!stop_.load(std::memory_order_relaxed)) {
-      // Drain incoming completions on every link in parallel (1-hop dual-port N=3).
       bool active = false;
       for (auto& l : links_) {
-        ibv::SparkIbvWc wcs[8];
-        int n = ibv::LibIbverbs::poll_cq(l.cq, 8, wcs, l.ctx);
-        if (n > 0) {
-          active = true;
-          for (int i = 0; i < n; ++i) {
-            if (wcs[i].status != ibv::kWcSuccess) {
-              continue;
-            }
-            if (wcs[i].opcode == ibv::kWcRecvRdmaWithImm) {
-              uint32_t imm = __builtin_bswap32(wcs[i].imm_data);
-              uint32_t s = (imm >> 4) & kSlotMask;
-              slot_arrived[s] += 1u;
-              post_empty_recv(l);
-            }
-          }
-        }
+        int before = l.send_inflight;
+        uint32_t sum_before = 0;
+        for (int s = 0; s < kNumSlots; ++s) sum_before += slot_arrived[s];
+        drain_cq(l, slot_arrived);
+        uint32_t sum_after = 0;
+        for (int s = 0; s < kNumSlots; ++s) sum_after += slot_arrived[s];
+        if (l.send_inflight != before || sum_after != sum_before) active = true;
       }
 
       uint64_t db = __atomic_load_n(&ctl_host_->gpu_doorbell_seq, __ATOMIC_ACQUIRE);
       if (db >= next_seq) {
         active = true;
+        if (error_.load(std::memory_order_acquire)) {
+          // Wake GPU immediately so a transport failure never hangs the stream.
+          __atomic_store_n(&ctl_host_->proxy_done_seq, next_seq, __ATOMIC_RELEASE);
+          ++next_seq;
+          continue;
+        }
         const uint64_t slot = (next_seq - 1) & kSlotMask;
         const uint64_t nbytes = ctl_host_->gpu_doorbell_nbytes;
         // Post all 1-hop writes back-to-back across distinct HCAs/ports.
         for (auto& l : links_) {
-          post_write_imm(l, slot, nbytes);
+          post_write_imm(l, slot, nbytes, slot_arrived);
         }
-        // Wait for all N-1 peer writes into this slot.
-        while (!stop_.load(std::memory_order_relaxed) && slot_arrived[slot] < need) {
+        // Wait for all N-1 peer writes into this slot (or error/stop).
+        while (!stop_.load(std::memory_order_relaxed) &&
+               !error_.load(std::memory_order_acquire) &&
+               slot_arrived[slot] < need) {
           for (auto& l : links_) {
-            ibv::SparkIbvWc wcs[8];
-            int n = ibv::LibIbverbs::poll_cq(l.cq, 8, wcs, l.ctx);
-            for (int i = 0; i < n; ++i) {
-              if (wcs[i].status == ibv::kWcSuccess &&
-                  wcs[i].opcode == ibv::kWcRecvRdmaWithImm) {
-                uint32_t imm = __builtin_bswap32(wcs[i].imm_data);
-                uint32_t s = (imm >> 4) & kSlotMask;
-                slot_arrived[s] += 1u;
-                post_empty_recv(l);
-              }
-            }
+            drain_cq(l, slot_arrived);
           }
         }
         if (stop_.load(std::memory_order_relaxed)) return;
-        slot_arrived[slot] -= need;
+        if (slot_arrived[slot] >= need) slot_arrived[slot] -= need;
         __atomic_store_n(&ctl_host_->proxy_done_seq, next_seq, __ATOMIC_RELEASE);
         ++next_seq;
       }
@@ -574,6 +599,8 @@ class RdmaMeshTransport {
   int cpu_core_;
   bool connected_ = false;
   std::atomic<bool> stop_{false};
+  std::atomic<bool> error_{false};
+  std::string error_msg_;
 
   std::unique_ptr<MappedRegion> ctl_mem_;
   std::unique_ptr<MappedRegion> send_mem_;

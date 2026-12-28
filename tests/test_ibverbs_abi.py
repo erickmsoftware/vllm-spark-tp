@@ -13,7 +13,9 @@ from vllm_spark_tp.uma_rdma.topology import (
     detect_high_freq_cores,
     filter_hcas,
     is_uma_cuda_device,
+    match_peer_hcas_by_subnet,
     plan_peer_hcas,
+    select_gid_index,
 )
 
 
@@ -125,3 +127,38 @@ def test_pcore_detection_and_topology_planners() -> None:
     assert filter_hcas(sample, require_active=True, nccl_ib_hca="") == ["rocep1s0f0", "rocep1s0f1"]
     assert filter_hcas(sample, require_active=True, nccl_ib_hca="^rocep1s0f1") == ["rocep1s0f0"]
     assert filter_hcas(sample, require_active=False, nccl_ib_hca="roceP2p1s0f0") == ["roceP2p1s0f0"]
+
+
+def test_rocev2_gid_autodetect_and_subnet_triangle_matching(tmp_path: Path) -> None:
+    types_dir = tmp_path / "rocep1s0f0" / "ports" / "1" / "gid_attrs" / "types"
+    gids_dir = tmp_path / "rocep1s0f0" / "ports" / "1" / "gids"
+    types_dir.mkdir(parents=True)
+    gids_dir.mkdir(parents=True)
+    entries = [
+        (0, "IB/RoCE v1", "fe80:0000:0000:0000:32c5:99ff:fe3f:a8b7"),
+        (1, "RoCE v2", "fe80:0000:0000:0000:32c5:99ff:fe3f:a8b7"),
+        (2, "IB/RoCE v1", "0000:0000:0000:0000:0000:ffff:0a0a:3402"),
+        (3, "RoCE v2", "0000:0000:0000:0000:0000:ffff:0a0a:3402"),
+    ]
+    for idx, gtype, gval in entries:
+        (types_dir / str(idx)).write_text(gtype + "\n")
+        (gids_dir / str(idx)).write_text(gval + "\n")
+    assert select_gid_index("rocep1s0f0", default=0, sysfs_ib_root=tmp_path) == 3
+
+    cidrs = [
+        {"rocep1s0f0": "10.10.52.2/30", "rocep1s0f1": "10.10.24.1/30"},
+        {"rocep1s0f1": "10.10.52.1/30", "rocep1s0f0": "10.10.43.2/30"},
+        {"rocep1s0f0": "10.10.24.2/30", "rocep1s0f1": "10.10.43.1/30"},
+    ]
+    assert match_peer_hcas_by_subnet(0, 3, cidrs, use_override=False) == [
+        "rocep1s0f0",
+        "rocep1s0f1",
+    ]
+    assert match_peer_hcas_by_subnet(1, 3, cidrs, use_override=False) == [
+        "rocep1s0f1",
+        "rocep1s0f0",
+    ]
+    assert match_peer_hcas_by_subnet(2, 3, cidrs, use_override=False) == [
+        "rocep1s0f0",
+        "rocep1s0f1",
+    ]

@@ -1,0 +1,88 @@
+{
+  "timestamp_utc": "2026-12-28T11:12:45.514629+00:00",
+  "mode": "multinode_roce_tp3_collective",
+  "world_size": 3,
+  "single_cta_threshold_bytes": 65536,
+  "gid_index": 3,
+  "cpu_core_rank0": 19,
+  "rank_peer_hcas": [
+    [
+      "rocep1s0f0",
+      "rocep1s0f1"
+    ],
+    [
+      "rocep1s0f1",
+      "rocep1s0f0"
+    ],
+    [
+      "rocep1s0f0",
+      "rocep1s0f1"
+    ]
+  ],
+  "hostname": "gx10-worker",
+  "torch_version": "2.16.0.dev20261116+cu135",
+  "cuda_version": "13.5",
+  "warmup": 30,
+  "iters": 200,
+  "telemetry": {
+    "nvidia_smi": "NVIDIA GB10, 2522 MHz, 44, 12.22 W"
+  },
+  "all_reduce_cuda_graph": [
+    {
+      "bytes": 4096,
+      "dtype": "bfloat16",
+      "uma_rdma_med_us": 14.53,
+      "uma_rdma_p95_us": 17.47,
+      "nccl_med_us": 83.95,
+      "nccl_p95_us": 114.11,
+      "speedup_vs_nccl": 5.778,
+      "matches_fp32_ref": true,
+      "rank_0ulp_identical": true,
+      "all_gather_ok": true,
+      "reduce_scatter_ok": true,
+      "sha256_prefix": "032953f227a4cc38"
+    },
+    {
+      "bytes": 20480,
+      "dtype": "bfloat16",
+      "uma_rdma_med_us": 34.05,
+      "uma_rdma_p95_us": 87.01,
+      "nccl_med_us": 91.62,
+      "nccl_p95_us": 97.82,
+      "speedup_vs_nccl": 2.691,
+      "matches_fp32_ref": true,
+      "rank_0ulp_identical": true,
+      "all_gather_ok": true,
+      "reduce_scatter_ok": true,
+      "sha256_prefix": "7a31ff2504baebd2"
+    },
+    {
+      "bytes": 65536,
+      "dtype": "bfloat16",
+      "uma_rdma_med_us": 85.22,
+      "uma_rdma_p95_us": 89.06,
+      "nccl_med_us": 110.16,
+      "nccl_p95_us": 114.46,
+      "speedup_vs_nccl": 1.293,
+      "matches_fp32_ref": true,
+      "rank_0ulp_identical": true,
+      "all_gather_ok": true,
+      "reduce_scatter_ok": true,
+      "sha256_prefix": "fedf3689de729f69"
+    },
+    {
+      "bytes": 163840,
+      "dtype": "bfloat16",
+      "uma_rdma_med_us": 80.86,
+      "uma_rdma_p95_us": 89.54,
+      "nccl_med_us": 188.22,
+      "nccl_p95_us": 205.34,
+      "speedup_vs_nccl": 2.328,
+      "matches_fp32_ref": true,
+      "rank_0ulp_identical": true,
+      "all_gather_ok": true,
+      "reduce_scatter_ok": true,
+      "sha256_prefix": "572495f94995e109"
+    }
+  ]
+}

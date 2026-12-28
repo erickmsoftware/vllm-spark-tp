@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
+import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -79,14 +81,123 @@ def filter_hcas(
     return selected
 
 
-def select_gid_index(default: int = 0) -> int:
+def select_gid_index(
+    hca_name: str | None = None,
+    default: int = 3,
+    *,
+    sysfs_ib_root: str | Path = "/sys/class/infiniband",
+) -> int:
+    """Return GID index for RoCEv2 IPv4 traffic (honors NCCL_IB_GID_INDEX first)."""
     raw = os.getenv("NCCL_IB_GID_INDEX")
-    if raw is None or not raw.strip():
-        return default
-    try:
-        return max(0, int(raw.strip()))
-    except ValueError:
-        return default
+    if raw is not None and raw.strip():
+        try:
+            return max(0, int(raw.strip()))
+        except ValueError:
+            return default
+
+    if hca_name:
+        types_dir = Path(sysfs_ib_root) / hca_name / "ports" / "1" / "gid_attrs" / "types"
+        gids_dir = Path(sysfs_ib_root) / hca_name / "ports" / "1" / "gids"
+        if types_dir.is_dir() and gids_dir.is_dir():
+            first_roce_v2: int | None = None
+            for idx in range(64):
+                t_file = types_dir / str(idx)
+                g_file = gids_dir / str(idx)
+                if not t_file.exists() or not g_file.exists():
+                    continue
+                try:
+                    gtype = t_file.read_text().strip()
+                    gval = g_file.read_text().strip().lower()
+                except OSError:
+                    continue
+                if "roce v2" not in gtype.lower():
+                    continue
+                if first_roce_v2 is None:
+                    first_roce_v2 = idx
+                if gval.startswith("0000:0000:0000:0000:0000:ffff:"):
+                    return idx
+            if first_roce_v2 is not None:
+                return first_roce_v2
+    return default
+
+
+def discover_hca_ipv4_networks(
+    hcas: Sequence[str],
+    *,
+    sysfs_ib_root: str | Path = "/sys/class/infiniband",
+) -> dict[str, str]:
+    """Map each HCA name to its IPv4 CIDR (e.g. '10.10.52.2/30') via sysfs + iproute2."""
+    out: dict[str, str] = {}
+    for hca in hcas:
+        ndev_file = Path(sysfs_ib_root) / hca / "ports" / "1" / "gid_attrs" / "ndevs" / "0"
+        if not ndev_file.exists():
+            continue
+        try:
+            netdev = ndev_file.read_text().strip()
+        except OSError:
+            continue
+        if not netdev:
+            continue
+        try:
+            proc = subprocess.run(
+                ["ip", "-o", "-4", "addr", "show", "dev", netdev],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+        except OSError:
+            continue
+        if proc.returncode != 0:
+            continue
+        for line in proc.stdout.splitlines():
+            parts = line.split()
+            if "inet" in parts:
+                idx = parts.index("inet")
+                if idx + 1 < len(parts):
+                    out[hca] = parts[idx + 1]
+                    break
+    return out
+
+
+def match_peer_hcas_by_subnet(
+    rank: int,
+    world_size: int,
+    all_rank_hca_cidrs: Sequence[dict[str, str]],
+    *,
+    fallback_hcas: Sequence[str] | None = None,
+    use_override: bool = True,
+) -> list[str]:
+    """Match each peer rank (ascending) to the local HCA sharing a direct IPv4 subnet."""
+    if use_override:
+        override = parse_hca_map_override(rank, world_size)
+        if override is not None:
+            return override
+
+    local_nets = {
+        hca: ipaddress.IPv4Interface(cidr).network
+        for hca, cidr in all_rank_hca_cidrs[rank].items()
+    }
+    chosen: list[str] = []
+    local_names = list(all_rank_hca_cidrs[rank].keys()) or list(fallback_hcas or [])
+    for p in range(world_size):
+        if p == rank:
+            continue
+        peer_nets = {
+            hca: ipaddress.IPv4Interface(cidr).network
+            for hca, cidr in all_rank_hca_cidrs[p].items()
+        }
+        matched: str | None = None
+        for lhca, lnet in local_nets.items():
+            if any(pnet == lnet for pnet in peer_nets.values()):
+                matched = lhca
+                break
+        if matched is None:
+            if not local_names:
+                raise ValueError(f"No HCA available on rank {rank} for peer {p}")
+            matched = local_names[len(chosen) % len(local_names)]
+        chosen.append(matched)
+    return chosen
 
 
 def parse_hca_map_override(rank: int, world_size: int) -> list[str] | None:

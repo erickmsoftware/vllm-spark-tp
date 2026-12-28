@@ -1,0 +1,110 @@
+{
+  "timestamp_utc": "2026-12-28T11:01:20.362936+00:00",
+  "mode": "multinode_roce_tp2_collective",
+  "world_size": 2,
+  "single_cta_threshold_bytes": 16384,
+  "gid_index": 3,
+  "cpu_core_rank0": 19,
+  "rank_peer_hcas": [
+    [
+      "rocep1s0f0"
+    ],
+    [
+      "rocep1s0f1"
+    ]
+  ],
+  "hostname": "gx10-worker",
+  "torch_version": "2.16.0.dev20261116+cu135",
+  "cuda_version": "13.5",
+  "warmup": 30,
+  "iters": 200,
+  "telemetry": {
+    "nvidia_smi": "NVIDIA GB10, 2567 MHz, 44, 16.08 W"
+  },
+  "all_reduce_cuda_graph": [
+    {
+      "bytes": 4096,
+      "dtype": "bfloat16",
+      "uma_rdma_med_us": 13.44,
+      "uma_rdma_p95_us": 17.63,
+      "nccl_med_us": 57.82,
+      "nccl_p95_us": 59.14,
+      "speedup_vs_nccl": 4.302,
+      "matches_fp32_ref": true,
+      "rank_0ulp_identical": true,
+      "all_gather_ok": true,
+      "reduce_scatter_ok": true,
+      "sha256_prefix": "5ffd91811705af13"
+    },
+    {
+      "bytes": 20480,
+      "dtype": "bfloat16",
+      "uma_rdma_med_us": 23.73,
+      "uma_rdma_p95_us": 29.7,
+      "nccl_med_us": 57.82,
+      "nccl_p95_us": 60.54,
+      "speedup_vs_nccl": 2.437,
+      "matches_fp32_ref": true,
+      "rank_0ulp_identical": true,
+      "all_gather_ok": true,
+      "reduce_scatter_ok": true,
+      "sha256_prefix": "a2ecd14210600a09"
+    },
+    {
+      "bytes": 65536,
+      "dtype": "bfloat16",
+      "uma_rdma_med_us": 48.34,
+      "uma_rdma_p95_us": 58.24,
+      "nccl_med_us": 58.43,
+      "nccl_p95_us": 68.83,
+      "speedup_vs_nccl": 1.209,
+      "matches_fp32_ref": true,
+      "rank_0ulp_identical": true,
+      "all_gather_ok": true,
+      "reduce_scatter_ok": true,
+      "sha256_prefix": "b24c31ad935e8271"
+    },
+    {
+      "bytes": 163840,
+      "dtype": "bfloat16",
+      "uma_rdma_med_us": 72.8,
+      "uma_rdma_p95_us": 79.1,
+      "nccl_med_us": 78.98,
+      "nccl_p95_us": 89.57,
+      "speedup_vs_nccl": 1.085,
+      "matches_fp32_ref": true,
+      "rank_0ulp_identical": true,
+      "all_gather_ok": true,
+      "reduce_scatter_ok": true,
+      "sha256_prefix": "b2c82bb8e1f6a414"
+    },
+    {
+      "bytes": 1048576,
+      "dtype": "bfloat16",
+      "uma_rdma_med_us": 240.82,
+      "uma_rdma_p95_us": 271.26,
+      "nccl_med_us": 449.09,
+      "nccl_p95_us": 498.08,
+      "speedup_vs_nccl": 1.865,
+      "matches_fp32_ref": true,
+      "rank_0ulp_identical": true,
+      "all_gather_ok": true,
+      "reduce_scatter_ok": true,
+      "sha256_prefix": "23c641276309526d"
+    },
+    {
+      "bytes": 4194304,
+      "dtype": "bfloat16",
+      "uma_rdma_med_us": 823.3,
+      "uma_rdma_p95_us": 936.13,
+      "nccl_med_us": 438.51,
+      "nccl_p95_us": 456.58,
+      "speedup_vs_nccl": 0.533,
+      "matches_fp32_ref": true,
+      "rank_0ulp_identical": true,
+      "all_gather_ok": true,
+      "reduce_scatter_ok": true,
+      "sha256_prefix": "1d4ad82bf1c73238"
+    }
+  ]
+}

@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <cstdlib>
 
 namespace spark_tp {
 namespace uma {
@@ -15,7 +16,7 @@ namespace uma {
 static constexpr int kNumSlots = 8;
 static constexpr uint64_t kSlotMask = kNumSlots - 1;
 static constexpr int kMaxWorldSize = 4;
-static constexpr size_t kSingleCtaThresholdBytes = 64 * 1024;
+static constexpr size_t kSingleCtaThresholdBytes = 16 * 1024;
 static constexpr int kBlockThreads = 256;
 
 enum CollectiveOp : uint32_t {
@@ -348,8 +349,20 @@ __global__ __launch_bounds__(kBlockThreads) void uma_reduce_scatter_kernel(
   uma_finish_slot(ctl, seq);
 }
 
+inline size_t single_cta_threshold_bytes() {
+  static const size_t threshold = []() -> size_t {
+    const char* raw = std::getenv("VLLM_SPARK_TP_SINGLE_CTA_BYTES");
+    if (!raw || !raw[0]) return kSingleCtaThresholdBytes;
+    char* end = nullptr;
+    unsigned long long val = std::strtoull(raw, &end, 10);
+    if (end == raw || val == 0) return kSingleCtaThresholdBytes;
+    return static_cast<size_t>(val);
+  }();
+  return threshold;
+}
+
 inline int pick_grid_size(uint64_t nbytes, int max_ctas = 8) {
-  if (nbytes <= kSingleCtaThresholdBytes) return 1;
+  if (nbytes <= single_cta_threshold_bytes()) return 1;
   uint64_t est = (nbytes + (32 * 1024 - 1)) / (32 * 1024);
   if (est < 2) est = 2;
   if (est > static_cast<uint64_t>(max_ctas)) est = static_cast<uint64_t>(max_ctas);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // PyTorch C++/CUDA extension bindings for vllm-spark-tp uma_rdma.
-#include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
 
 #include <cstring>
@@ -171,7 +171,7 @@ void launch_all_reduce_impl(uma::UmaControlBlock* ctl, uint8_t* send_dev, uint8_
 void launch_all_reduce(int world_size, uma::UmaControlBlock* ctl, uint8_t* send_dev,
                        uint8_t* recv_dev, size_t slot_bytes, int rank,
                        const torch::Tensor& input, torch::Tensor& output) {
-  auto stream = at::cuda::getCurrentCUDAStream(input.device().index());
+  auto stream = c10::cuda::getCurrentCUDAStream(input.device().index());
   if (world_size == 2) {
     launch_all_reduce_impl<2>(ctl, send_dev, recv_dev, slot_bytes, rank, input, output, stream);
   } else if (world_size == 3) {
@@ -192,7 +192,7 @@ void launch_all_gather(int world_size, uma::UmaControlBlock* ctl, uint8_t* send_
     throw std::invalid_argument("tensor bytes exceed slot_bytes");
   }
   const int grid = uma::pick_grid_size(nbytes);
-  auto stream = at::cuda::getCurrentCUDAStream(input.device().index());
+  auto stream = c10::cuda::getCurrentCUDAStream(input.device().index());
   const auto* in_ptr = static_cast<const uint8_t*>(input.data_ptr());
   auto* out_ptr = static_cast<uint8_t*>(output.data_ptr());
   if (world_size == 2) {
@@ -245,7 +245,7 @@ void launch_reduce_scatter_impl(uma::UmaControlBlock* ctl, uint8_t* send_dev, ui
 void launch_reduce_scatter(int world_size, uma::UmaControlBlock* ctl, uint8_t* send_dev,
                            uint8_t* recv_dev, size_t slot_bytes, int rank,
                            const torch::Tensor& input, torch::Tensor& output) {
-  auto stream = at::cuda::getCurrentCUDAStream(input.device().index());
+  auto stream = c10::cuda::getCurrentCUDAStream(input.device().index());
   if (world_size == 2) {
     launch_reduce_scatter_impl<2>(ctl, send_dev, recv_dev, slot_bytes, rank, input, output, stream);
   } else if (world_size == 3) {
@@ -373,12 +373,17 @@ class RdmaMeshHandle {
 
   torch::Tensor all_reduce(const torch::Tensor& input) {
     auto out = torch::empty_like(input);
+    all_reduce_into(input, out);
+    return out;
+  }
+
+  void all_reduce_into(const torch::Tensor& input, torch::Tensor& output) {
     TORCH_CHECK(input.is_cuda() && input.is_contiguous(), "input must be contiguous CUDA tensor");
+    TORCH_CHECK(output.is_cuda() && output.is_contiguous(), "output must be contiguous CUDA tensor");
     c10::cuda::CUDAGuard guard(input.device());
     launch_all_reduce(transport_->world_size(), transport_->ctl_dev(), transport_->send_dev(),
                       transport_->recv_dev(), transport_->slot_bytes(), transport_->rank(), input,
-                      out);
-    return out;
+                      output);
   }
 
   torch::Tensor all_gather(const torch::Tensor& input) {
@@ -386,12 +391,17 @@ class RdmaMeshHandle {
     shape.push_back(transport_->world_size());
     for (auto s : input.sizes()) shape.push_back(s);
     auto out = torch::empty(shape, input.options());
+    all_gather_into(input, out);
+    return out;
+  }
+
+  void all_gather_into(const torch::Tensor& input, torch::Tensor& output) {
     TORCH_CHECK(input.is_cuda() && input.is_contiguous(), "input must be contiguous CUDA tensor");
+    TORCH_CHECK(output.is_cuda() && output.is_contiguous(), "output must be contiguous CUDA tensor");
     c10::cuda::CUDAGuard guard(input.device());
     launch_all_gather(transport_->world_size(), transport_->ctl_dev(), transport_->send_dev(),
                       transport_->recv_dev(), transport_->slot_bytes(), transport_->rank(), input,
-                      out);
-    return out;
+                      output);
   }
 
   torch::Tensor reduce_scatter(const torch::Tensor& input) {
@@ -401,12 +411,18 @@ class RdmaMeshHandle {
     std::vector<int64_t> shape(input.sizes().begin(), input.sizes().end());
     shape[0] /= ws;
     auto out = torch::empty(shape, input.options());
+    reduce_scatter_into(input, out);
+    return out;
+  }
+
+  void reduce_scatter_into(const torch::Tensor& input, torch::Tensor& output) {
+    const int ws = transport_->world_size();
     TORCH_CHECK(input.is_cuda() && input.is_contiguous(), "input must be contiguous CUDA tensor");
+    TORCH_CHECK(output.is_cuda() && output.is_contiguous(), "output must be contiguous CUDA tensor");
     c10::cuda::CUDAGuard guard(input.device());
     launch_reduce_scatter(ws, transport_->ctl_dev(), transport_->send_dev(),
                           transport_->recv_dev(), transport_->slot_bytes(), transport_->rank(),
-                          input, out);
-    return out;
+                          input, output);
   }
 
   void destroy() {
@@ -443,7 +459,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("local_metadata", &spark_tp::RdmaMeshHandle::local_metadata)
       .def("connect", &spark_tp::RdmaMeshHandle::connect)
       .def("all_reduce", &spark_tp::RdmaMeshHandle::all_reduce)
+      .def("all_reduce_into", &spark_tp::RdmaMeshHandle::all_reduce_into)
       .def("all_gather", &spark_tp::RdmaMeshHandle::all_gather)
+      .def("all_gather_into", &spark_tp::RdmaMeshHandle::all_gather_into)
       .def("reduce_scatter", &spark_tp::RdmaMeshHandle::reduce_scatter)
+      .def("reduce_scatter_into", &spark_tp::RdmaMeshHandle::reduce_scatter_into)
       .def("destroy", &spark_tp::RdmaMeshHandle::destroy);
 }

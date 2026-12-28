@@ -13,9 +13,10 @@ import torch
 from .native import load_extension
 from .topology import (
     detect_high_freq_cores,
+    discover_hca_ipv4_networks,
     filter_hcas,
     is_uma_cuda_device,
-    plan_peer_hcas,
+    match_peer_hcas_by_subnet,
     select_gid_index,
 )
 
@@ -118,10 +119,15 @@ class UmaRdmaCommunicator:
             logger.debug("uma_rdma[%s]: not all ranks have active RDMA HCAs", group_name)
             return None
 
-        peer_hcas = plan_peer_hcas(rank, world_size, active_hcas)
+        local_hca_cidrs = discover_hca_ipv4_networks(active_hcas)
+        all_hca_cidrs: list[dict[str, str]] = [{} for _ in range(world_size)]
+        dist.all_gather_object(all_hca_cidrs, local_hca_cidrs, group=cpu_group)
+        peer_hcas = match_peer_hcas_by_subnet(
+            rank, world_size, all_hca_cidrs, fallback_hcas=active_hcas
+        )
         pcores = detect_high_freq_cores()
         cpu_core = pcores[cpu_core_offset] if cpu_core_offset < len(pcores) else -1
-        gid_index = select_gid_index(default=0)
+        gid_index = select_gid_index(hca_name=peer_hcas[0], default=3)
         slot_bytes = max_bytes if max_bytes is not None else _max_bytes_from_env()
 
         handle = ext.RdmaMeshHandle(rank, world_size, slot_bytes, peer_hcas, gid_index, cpu_core)

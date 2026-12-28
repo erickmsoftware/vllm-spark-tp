@@ -42,12 +42,57 @@ vllm.general_plugins ("spark_tp" -> vllm_spark_tp.plugin:register)
 
 ---
 
-## Validation Status (Measured on NVIDIA GB10, `SM121`, CUDA `13.4` / `PyTorch 2.14.1+cu130`)
+## Live Multi-Node 200G ConnectX-7 RoCEv2 Results (`NVIDIA GB10`, `SM121`, CUDA `13.5`)
 
-> **Important scope note:** All numbers below were measured on a **standalone GB10 build node** (`roce*` ports currently `PORT_DOWN`). Real `mlx5` `ibv_reg_mr` unified-memory registration (`relaxed_ordering=true`) and single-node multi-rank CUDA-Graph `LocalMeshTransport` kernels are verified live. Multi-node **200G ConnectX-7 RoCE** throughput/latency numbers vs. `PyNccl` will be added in a scheduled maintenance window on the 3-node switchless triangle cluster.
+Measured across 3 physical ASUS Ascent GX10 (`GB10` / `SM121`) nodes wired in a **switchless 200GbE ConnectX-7 triangle** (`MTU 9000`, RoCEv2 IPv4 GID index `3`, pinned Cortex-X925 core `19`, `PyTorch 2.16.0.dev20261116+cu135`, `warmup=30`, `iters=200`, CUDA Graph replay).
+
+### 1. `TP=2` Point-to-Point RoCEv2 (`all_reduce`, `BF16`)
+
+From [`results/gb10_roce_tp2_bench.json`](results/gb10_roce_tp2_bench.json) (`gx10-worker` `rocep1s0f0` ↔ `gx10-worker2` `rocep1s0f1`, `single_cta_threshold_bytes=16384`):
+
+| Bytes | `uma_rdma` med (p95) µs | `PyNccl` med (p95) µs | Speedup vs NCCL | FP32 Ref | Rank `0-ULP` | `AG` / `RS` |
+|---:|---:|---:|---:|:---:|:---:|:---:|
+| 4,096 | **13.44** (17.63) | 57.82 (59.14) | **4.30×** | `true` | `true` | `true` / `true` |
+| 20,480 | **23.73** (29.70) | 57.82 (60.54) | **2.44×** | `true` | `true` | `true` / `true` |
+| 65,536 | **48.34** (58.24) | 58.43 (68.83) | **1.21×** | `true` | `true` | `true` / `true` |
+| 163,840 | **72.80** (79.10) | 78.98 (89.57) | **1.09×** | `true` | `true` | `true` / `true` |
+| 1,048,576 | **240.82** (271.26) | 449.09 (498.08) | **1.87×** | `true` | `true` | `true` / `true` |
+| 4,194,304 | 823.30 (936.13) | **438.51** (456.58) | 0.53× | `true` | `true` | `true` / `true` |
+
+### 2. `TP=3` Switchless Triangle RoCEv2 (`all_reduce`, `BF16` — 1-Hop Dual-Port Full-Mesh)
+
+From [`results/gb10_roce_tp3_t16k.json`](results/gb10_roce_tp3_t16k.json) (winning `single_cta_threshold_bytes=16384` from our `16K/32K/64K` sweep in [`t32k`](results/gb10_roce_tp3_t32k.json) / [`t64k`](results/gb10_roce_tp3_t64k.json)), compared against tuned `NCCL_ALGO=Ring` + `NCCL_IB_SUBNET_AWARE_ROUTING=1` + `NCCL_SWITCHLESS_BIDIRECTIONAL=1` (stock unflagged NCCL timed out on the triangle):
+
+| Bytes | `uma_rdma` med (p95) µs | Tuned NCCL med (p95) µs | Speedup vs NCCL | FP32 Ref | Rank `0-ULP` | `AG` / `RS` |
+|---:|---:|---:|---:|:---:|:---:|:---:|
+| 4,096 | **15.30** (15.74) | 70.78 (72.96) | **4.63×** | `true` | `true` | `true` / `true` |
+| 20,480 | **25.92** (29.66) | 64.93 (75.01) | **2.51×** | `true` | `true` | `true` / `true` |
+| 65,536 | **56.51** (72.96) | 78.99 (85.47) | **1.40×** | `true` | `true` | `true` / `true` |
+| 163,840 | **80.93** (83.55) | 138.45 (153.89) | **1.71×** | `true` | `true` | `true` / `true` |
+| 1,048,576 | 306.18 (310.46) | **290.05** (522.75) | 0.95× | `true` | `true` | `true` / `true` |
+| 4,194,304 | 1,148.51 (1,467.52) | **709.31** (753.92) | 0.62× | `true` | `true` | `true` / `true` |
+
+*Threshold sweep summary (`TP=3`):* `16 KiB` beat `32 KiB` and `64 KiB` on `20 KiB` (`25.92 µs` vs `33.82` / `34.05 µs`) and matched/beat them on `64 KiB` (`56.51 µs` vs `56.38` / `85.22 µs`). Recommend setting `VLLM_SPARK_TP_RDMA_MAX_BYTES=1048576` (or `2097152` on `TP=2`) so multi-megabyte transfers fall through to NCCL.
+
+### 3. Live 3-Node `Flex-TP TP=3` vs `PP=3` Transformer Decode Layer (`BF16`, `kv_len=512`)
+
+From [`results/gb10_roce_tp3_flex_layer.json`](results/gb10_roce_tp3_flex_layer.json) (`uma_rdma` vs tuned NCCL vs serialized `PP=3` layer hop):
+
+| Model Geometry | Batch | `Flex-TP TP=3` + `uma_rdma` (µs) | `Flex-TP TP=3` + NCCL (µs) | `PP=3` ref (µs) | Speedup vs NCCL | Speedup vs `PP=3` | `argmax_match` |
+|---|---:|---:|---:|---:|---:|---:|:---:|
+| Llama-3-70B (`64/8`, `H=8192`, `I=28672`) | 1 | 2,534.26 | **2,490.42** | 6,932.05 | 0.98× | **2.74×** | `true` |
+| Llama-3-70B (`64/8`, `H=8192`, `I=28672`) | 8 | **3,294.21** | 3,304.86 | 8,211.60 | 1.00× | **2.49×** | `true` |
+| Qwen3-235B-style (`64/4`, `H=4096`, `I=12288`, QK-Norm, `kv_dup=2`) | 1 | **1,001.28** | 1,016.38 | 2,214.11 | **1.02×** | **2.21×** | `true` |
+| Qwen3-235B-style (`64/4`, `H=4096`, `I=12288`, QK-Norm, `kv_dup=2`) | 8 | **1,086.85** | 1,115.23 | 2,549.46 | **1.03×** | **2.35×** | `true` |
+
+*Notes:* Dense BF16 70B compute dominates single-layer latency (`~2.5 ms`); collective latency savings are largest on quantized MXFP4/NVFP4/MoE decode steps. `uma_vs_nccl_max_diff` (`0.0625–0.25` on large unnormalized BF16 projections) reflects FP32 (`uma_rdma`) vs BF16 (`NCCL`) reduction precision; `argmax_match` is `true` across all 4 cases.
+
+---
+
+## Single-Node Validation Status (Standalone `gx10-master`, `SM121`, CUDA `13.4` / `PyTorch 2.14.1+cu130`)
 
 ### Test Suite & Hardware Probes
-- **`pytest -q`:** **`172 passed in 14.36s`** (`ruff check .` & `ruff format --check .` clean)
+- **`pytest -q`:** **`173 passed`** (`ruff check .` & `ruff format --check .` clean)
 - **`csrc/ibverbs_abi.h`:** 100% `static_assert` match against system `<infiniband/verbs.h>` (`aarch64` LP64)
 - **Live `mlx5` UMA MR probe (`rocep1s0f0`):** `ok: true`, `lkey/rkey: 23301`, **`relaxed_ordering: true`**, `qp_created: true`, `max_inline_data: 316`
 - **CUDA Graph ring-wrap test:** `32` consecutive replays (`4×` full wraps of `kNumSlots = 8`) across `N = 2, 3, 4` with changing payloads — `0-ULP` rank-identical SHA-256 on every replay
