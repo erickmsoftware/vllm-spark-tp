@@ -6,6 +6,8 @@ Zero-copy **N-node (`TP=2/3/4`) ConnectX-7 UMA RDMA collectives** + **non-power-
 
 No custom vLLM fork required: both modules register through `vllm.general_plugins` and fall back cleanly when hardware requirements are not met.
 
+![Live 3-Node GB10 200G RoCEv2 & Flex-TP Benchmarks](results/roce_triangle_bench.png)
+
 ---
 
 ## Why This Exists
@@ -94,7 +96,7 @@ From [`results/gb10_roce_tp3_flex_layer.json`](results/gb10_roce_tp3_flex_layer.
 ## Single-Node Validation Status (Standalone `gx10-master`, `SM121`, CUDA `13.4` / `PyTorch 2.14.1+cu130`)
 
 ### Test Suite & Hardware Probes
-- **`pytest -q`:** **`173 passed`** (`ruff check .` & `ruff format --check .` clean)
+- **`pytest -q`:** **`187 passed`** (`ruff check .` & `ruff format --check .` clean; includes `vllm-spark-tp doctor` CLI tests + 2-layer `BF16` / `FP8` block-128 / `NVFP4` E2M1 block-16 `Flex-TP TP=3` logit-parity tests across Llama-3 `32/8` and Qwen3 `64/4` `kv_dup=2`)
 - **`csrc/ibverbs_abi.h`:** 100% `static_assert` match against system `<infiniband/verbs.h>` (`aarch64` LP64)
 - **Live `mlx5` UMA MR probe (`rocep1s0f0`):** `ok: true`, `lkey/rkey: 23301`, **`relaxed_ordering: true`**, `qp_created: true`, `max_inline_data: 316`
 - **CUDA Graph ring-wrap test:** `32` consecutive replays (`4×` full wraps of `kNumSlots = 8`) across `N = 2, 3, 4` with changing payloads — `0-ULP` rank-identical SHA-256 on every replay
@@ -142,12 +144,16 @@ From [`results/gb10_flex_tp_equiv.json`](results/gb10_flex_tp_equiv.json) (RMSNo
 ```bash
 uv pip install -e ".[dev]"
 
-# Run unit + live CUDA kernel + mlx5 MR probe tests
+# Inspect GB10 UMA, P-cores, ConnectX-7 HCAs, MTU, GID index, and copy-paste exports
+vllm-spark-tp doctor --tp 3 --probe-mr
+
+# Run unit + live CUDA kernel + quantized E2E + mlx5 MR probe tests
 pytest -v
 
-# Regenerate GB10 local-mesh baseline & Flex-TP equivalence receipts
+# Regenerate GB10 local-mesh baseline, Flex-TP equivalence, and benchmark chart
 uv run python benchmarks/bench_uma_rdma.py --out results/gb10_local_mesh_baseline.json
 uv run python benchmarks/bench_flex_tp_equiv.py --out results/gb10_flex_tp_equiv.json
+uv run --no-project --with matplotlib --with numpy python scripts/generate_charts.py
 ```
 
 ### Environment Variables
@@ -167,8 +173,9 @@ uv run python benchmarks/bench_flex_tp_equiv.py --out results/gb10_flex_tp_equiv
 ## Roadmap
 
 1. ~~Multi-node 200G ConnectX-7 RoCE benchmarks (`TP=2`, `TP=3` switchless triangle vs. tuned NCCL & `PP=3`).~~ *(Done — see results above.)*
-2. Multi-rail striping for `N=2` large payloads (`> 1 MiB`).
-3. End-to-end `vllm serve` FP8 / NVFP4 checkpoint loading tests under `flex_tp`.
+2. ~~`vllm-spark-tp doctor` CLI + multi-layer quantized (`BF16`, `FP8` block-128, `NVFP4` E2M1 block-16) `Flex-TP` logit-parity tests + hero benchmark chart.~~ *(Done in `v0.2.0`.)*
+3. Multi-rail striping for `N=2` large payloads (`> 1 MiB`).
+4. Live `vllm serve` checkpoint loading smoke tests on multi-node GB10.
 
 ---
 

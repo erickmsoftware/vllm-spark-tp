@@ -283,3 +283,85 @@ def plan_peer_hcas(
         # Distinct direct port per peer on a switchless 3-node triangle.
         return [available_hcas[i] for i in range(num_peers)]
     return [available_hcas[i % len(available_hcas)] for i in range(num_peers)]
+
+
+def _read_text_or_none(path: Path) -> str | None:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return None
+
+
+def read_hca_sysfs_info(
+    *,
+    sysfs_ib_root: str | Path = "/sys/class/infiniband",
+    sysfs_net_root: str | Path = "/sys/class/net",
+) -> list[dict[str, Any]]:
+    """Inspect RDMA HCAs via sysfs (port 1 state, link layer, rate, MTU, IPv4 CIDR, GID index)."""
+    ib_root = Path(sysfs_ib_root)
+    net_root = Path(sysfs_net_root)
+    if not ib_root.is_dir():
+        return []
+
+    infos: list[dict[str, Any]] = []
+    for hca_dir in sorted(p for p in ib_root.iterdir() if p.is_dir()):
+        name = hca_dir.name
+        port1 = hca_dir / "ports" / "1"
+        state_raw = _read_text_or_none(port1 / "state") or "UNKNOWN"
+        active = "ACTIVE" in state_raw.upper()
+        link_layer = _read_text_or_none(port1 / "link_layer") or "unknown"
+        rate = _read_text_or_none(port1 / "rate") or "unknown"
+        netdev = _read_text_or_none(port1 / "gid_attrs" / "ndevs" / "0")
+        mtu: int | None = None
+        ipv4_cidr: str | None = None
+        if netdev:
+            mtu_raw = _read_text_or_none(net_root / netdev / "mtu")
+            if mtu_raw and mtu_raw.isdigit():
+                mtu = int(mtu_raw)
+            ipv4_cidr = get_interface_ipv4_cidr(netdev)
+        gid_index = select_gid_index(name, sysfs_ib_root=ib_root)
+        infos.append(
+            {
+                "name": name,
+                "state": state_raw,
+                "active": active,
+                "active_ports": 1 if active else 0,
+                "link_layer": link_layer,
+                "rate": rate,
+                "netdev": netdev,
+                "mtu": mtu,
+                "ipv4_cidr": ipv4_cidr,
+                "gid_index": gid_index,
+            }
+        )
+    return infos
+
+
+def build_recommended_env(
+    *,
+    tp_size: int,
+    hca_infos: Sequence[dict[str, Any]],
+) -> dict[str, str]:
+    """Build recommended vllm-spark-tp + NCCL environment variables for a given TP size."""
+    if tp_size < 2:
+        raise ValueError(f"tp_size must be >= 2, got {tp_size}")
+
+    active = [h for h in hca_infos if h.get("active")]
+    chosen = active if active else list(hca_infos)
+    env: dict[str, str] = {
+        "VLLM_SPARK_TP_RDMA": "1",
+        "VLLM_SPARK_TP_FLEX": "1",
+        "VLLM_SPARK_TP_SINGLE_CTA_BYTES": "16384",
+        "VLLM_SPARK_TP_RDMA_MAX_BYTES": "2097152" if tp_size == 2 else "1048576",
+    }
+    if chosen:
+        env["NCCL_IB_HCA"] = ",".join(str(h["name"]) for h in chosen)
+        gid_raw = chosen[0].get("gid_index")
+        env["NCCL_IB_GID_INDEX"] = str(gid_raw if gid_raw is not None else 3)
+    else:
+        env["NCCL_IB_GID_INDEX"] = "3"
+
+    if tp_size == 3:
+        env["NCCL_IB_SUBNET_AWARE_ROUTING"] = "1"
+        env["NCCL_SWITCHLESS_BIDIRECTIONAL"] = "1"
+    return env

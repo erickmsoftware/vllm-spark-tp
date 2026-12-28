@@ -27,4 +27,6 @@ jobs:
             tests/test_vllm_plugin_hooks.py \
             tests/test_ibverbs_abi.py \
             tests/test_flex_tp_equivalence.py \
+            tests/test_flex_tp_quantized_e2e.py \
+            tests/test_doctor_cli.py \
             -k "not dlopen and not probe_uma_mr and not abi_header and not transformer_equivalence and not fp8_block_scale_flex_tp3"

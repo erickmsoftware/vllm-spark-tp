@@ -135,3 +135,83 @@ def pad_fp8_block_scale(
     out = scale.new_ones((s_pad_r, s_pad_c))
     out[:s_real_r, :s_real_c].copy_(scale)
     return out
+
+
+def pad_nvfp4_weight_and_scales(
+    packed_weight: torch.Tensor,
+    block_scales: torch.Tensor,
+    *,
+    real_rows: int,
+    padded_rows: int,
+    real_cols: int,
+    padded_cols: int,
+    block_size: int = 16,
+    kv_dup_factor: int = 1,
+    num_kv_heads: int | None = None,
+    head_dim: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pad packed NVFP4 E2M1 uint8 weights (2 nibbles/byte along cols) and FP8 block scales.
+
+    When ``kv_dup_factor > 1``, repeats each real KV head across both packed weights and
+    block scales before zero-padding weights (0x00) and unit-scale padding scales (1.0).
+    """
+    if real_cols % block_size != 0 or padded_cols % block_size != 0:
+        raise ValueError(
+            f"NVFP4 cols must be multiples of block_size={block_size}, "
+            f"got real_cols={real_cols}, padded_cols={padded_cols}"
+        )
+    if packed_weight.dtype != torch.uint8:
+        raise ValueError(f"Expected uint8 packed NVFP4 weight, got {packed_weight.dtype}")
+    if packed_weight.shape != (real_rows, real_cols // 2):
+        raise ValueError(
+            f"Expected packed_weight shape {(real_rows, real_cols // 2)}, "
+            f"got {tuple(packed_weight.shape)}"
+        )
+    if block_scales.shape != (real_rows, real_cols // block_size):
+        raise ValueError(
+            f"Expected block_scales shape {(real_rows, real_cols // block_size)}, "
+            f"got {tuple(block_scales.shape)}"
+        )
+
+    eff_w = packed_weight
+    eff_s = block_scales
+    eff_rows = real_rows
+    if kv_dup_factor > 1:
+        if num_kv_heads is None or head_dim is None or real_rows != num_kv_heads * head_dim:
+            raise ValueError(
+                "kv_dup_factor > 1 requires num_kv_heads and head_dim with "
+                "real_rows == num_kv_heads * head_dim"
+            )
+        eff_w = (
+            packed_weight.view(num_kv_heads, head_dim, real_cols // 2)
+            .repeat_interleave(kv_dup_factor, dim=0)
+            .reshape(num_kv_heads * kv_dup_factor * head_dim, real_cols // 2)
+        )
+        eff_s = (
+            block_scales.view(num_kv_heads, head_dim, real_cols // block_size)
+            .repeat_interleave(kv_dup_factor, dim=0)
+            .reshape(num_kv_heads * kv_dup_factor * head_dim, real_cols // block_size)
+        )
+        eff_rows = num_kv_heads * kv_dup_factor * head_dim
+
+    if padded_rows < eff_rows or padded_cols < real_cols:
+        raise ValueError(
+            f"Padded shape {(padded_rows, padded_cols)} smaller than "
+            f"effective {(eff_rows, real_cols)}"
+        )
+
+    if (padded_rows, padded_cols) == (eff_rows, real_cols):
+        return eff_w, eff_s
+
+    out_w = packed_weight.new_zeros((padded_rows, padded_cols // 2))
+    out_w[:eff_rows, : real_cols // 2].copy_(eff_w)
+
+    unit_scale = torch.tensor(1.0, dtype=block_scales.dtype, device=block_scales.device)
+    out_s = torch.full(
+        (padded_rows, padded_cols // block_size),
+        unit_scale,
+        dtype=block_scales.dtype,
+        device=block_scales.device,
+    )
+    out_s[:eff_rows, : real_cols // block_size].copy_(eff_s)
+    return out_w, out_s
