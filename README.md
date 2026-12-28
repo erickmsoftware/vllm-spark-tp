@@ -14,7 +14,7 @@ No custom vLLM fork required: both modules register through `vllm.general_plugin
 
 | Problem | Stock vLLM / Existing PRs | `vllm-spark-tp` |
 |---|---|---|
-| Multi-node GB10 UMA small-message AllReduce | Falls back to `PyNccl` (~30–40 µs); [`vllm#72813`](https://github.com/vllm-project/vllm/pull/72813) targets `world_size == 2` only inside vLLM core | Drop-in `vllm.general_plugins` package for **`N = 2, 3, 4`** — including **1-hop simultaneous dual-port full-mesh for switchless 3-node ConnectX-7 triangles** |
+| Multi-node GB10 UMA small-message AllReduce | Falls back to `PyNccl` (57.82 µs at 4 KiB on this rig); [`vllm#72813`](https://github.com/vllm-project/vllm/pull/72813) targets `world_size == 2` only inside vLLM core | Drop-in `vllm.general_plugins` package for **`N = 2, 3, 4`** — including **1-hop simultaneous dual-port full-mesh for switchless 3-node ConnectX-7 triangles** |
 | Batch-invariant collectives (`VLLM_BATCH_INVARIANT=1`) | FlashInfer and AITER disable themselves (no fixed reduction order) | **Fixed rank-order (`r = 0..N-1`) FP32 accumulation** — `0-ULP` bit-identical across all ranks and replays |
 | Build-time `rdma-core` dependency | Requires `libibverbs-dev` headers on build host | Clean-room LP64 `rdma-core` ABI shim loaded via **`dlopen("libibverbs.so.1")`** (verified byte-for-byte with `static_assert` against system `<infiniband/verbs.h>`) |
 | `TP=3 / 5 / 6 / 7` on 32/64-head models | Crashes on `num_heads % tp == 0`; [`vllm#47759`](https://github.com/vllm-project/vllm/pull/47759) is 63 files / +7,100 lines for Qwen3.5 only | Virtual config padding + zero-padded weight loaders (**`kv_dup=2`** cuts Qwen3 `64/4` @ `TP=3` Q overhead from `+50.0%` to **`+12.5%`**) |
@@ -52,7 +52,7 @@ Measured across 3 physical ASUS Ascent GX10 (`GB10` / `SM121`) nodes wired in a 
 
 ### 1. `TP=2` Point-to-Point RoCEv2 (`all_reduce`, `BF16`)
 
-From [`results/gb10_roce_tp2_bench.json`](results/gb10_roce_tp2_bench.json) (`gx10-worker` `rocep1s0f0` ↔ `gx10-worker2` `rocep1s0f1`, `single_cta_threshold_bytes=16384`):
+From [`results/gb10_roce_tp2_bench.json`](results/gb10_roce_tp2_bench.json) (two nodes of the triangle, `rocep1s0f0` ↔ `rocep1s0f1`, `single_cta_threshold_bytes=16384`):
 
 | Bytes | `uma_rdma` med (p95) µs | `PyNccl` med (p95) µs | Speedup vs NCCL | FP32 Ref | Rank `0-ULP` | `AG` / `RS` |
 |---:|---:|---:|---:|:---:|:---:|:---:|
@@ -93,7 +93,7 @@ From [`results/gb10_roce_tp3_flex_layer.json`](results/gb10_roce_tp3_flex_layer.
 
 ---
 
-## Single-Node Validation Status (Standalone `gx10-master`, `SM121`, CUDA `13.4` / `PyTorch 2.14.1+cu130`)
+## Single-Node Validation Status (Standalone GB10, `SM121`, CUDA `13.4` / `PyTorch 2.14.1+cu130`)
 
 ### Test Suite & Hardware Probes
 - **`pytest -q`:** **`187 passed`** (`ruff check .` & `ruff format --check .` clean; includes `vllm-spark-tp doctor` CLI tests + 2-layer `BF16` / `FP8` block-128 / `NVFP4` E2M1 block-16 `Flex-TP TP=3` logit-parity tests across Llama-3 `32/8` and Qwen3 `64/4` `kv_dup=2`)
