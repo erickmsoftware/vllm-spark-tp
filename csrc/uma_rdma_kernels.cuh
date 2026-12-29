@@ -80,6 +80,14 @@ __device__ __forceinline__ uint16_t ld_global_cv_u16(const uint16_t* ptr) {
   return static_cast<uint16_t>(val);
 }
 
+__device__ __forceinline__ uint4 ld_global_cv_v4_u32(const uint4* ptr) {
+  uint4 val;
+  asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(val.x), "=r"(val.y), "=r"(val.z), "=r"(val.w)
+               : "l"(ptr));
+  return val;
+}
+
 __device__ __forceinline__ float ld_global_cv_f32(const float* ptr) {
   uint32_t bits = ld_global_cv_u32(reinterpret_cast<const uint32_t*>(ptr));
   return __uint_as_float(bits);
@@ -207,9 +215,26 @@ __device__ __forceinline__ void uma_finish_slot(UmaControlBlock* ctl, uint64_t s
 __device__ __forceinline__ void copy_bytes_to_send(uint8_t* dst, const uint8_t* src,
                                                    uint64_t nbytes, uint64_t tid,
                                                    uint64_t stride) {
-  const bool aligned4 = ((reinterpret_cast<uintptr_t>(src) |
-                          reinterpret_cast<uintptr_t>(dst)) & 3u) == 0u;
-  if (aligned4) {
+  const uintptr_t align = reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst);
+  if ((align & 15u) == 0u) {
+    const uint64_t nvecs = nbytes >> 4;
+    auto* d16 = reinterpret_cast<uint4*>(dst);
+    const auto* s16 = reinterpret_cast<const uint4*>(src);
+    for (uint64_t i = tid; i < nvecs; i += stride) {
+      d16[i] = s16[i];
+    }
+    const uint64_t off = nvecs << 4;
+    const uint64_t rem = nbytes - off;
+    const uint64_t nwords = rem >> 2;
+    auto* d32 = reinterpret_cast<uint32_t*>(dst + off);
+    const auto* s32 = reinterpret_cast<const uint32_t*>(src + off);
+    for (uint64_t i = tid; i < nwords; i += stride) {
+      d32[i] = s32[i];
+    }
+    for (uint64_t i = off + (nwords << 2) + tid; i < nbytes; i += stride) {
+      dst[i] = src[i];
+    }
+  } else if ((align & 3u) == 0u) {
     uint64_t nwords = nbytes >> 2;
     auto* d32 = reinterpret_cast<uint32_t*>(dst);
     const auto* s32 = reinterpret_cast<const uint32_t*>(src);
@@ -229,9 +254,26 @@ __device__ __forceinline__ void copy_bytes_to_send(uint8_t* dst, const uint8_t* 
 __device__ __forceinline__ void copy_bytes_cv(uint8_t* dst, const uint8_t* src,
                                               uint64_t nbytes, uint64_t tid,
                                               uint64_t stride) {
-  const bool aligned4 = ((reinterpret_cast<uintptr_t>(src) |
-                          reinterpret_cast<uintptr_t>(dst)) & 3u) == 0u;
-  if (aligned4) {
+  const uintptr_t align = reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst);
+  if ((align & 15u) == 0u) {
+    const uint64_t nvecs = nbytes >> 4;
+    auto* d16 = reinterpret_cast<uint4*>(dst);
+    const auto* s16 = reinterpret_cast<const uint4*>(src);
+    for (uint64_t i = tid; i < nvecs; i += stride) {
+      d16[i] = ld_global_cv_v4_u32(s16 + i);
+    }
+    const uint64_t off = nvecs << 4;
+    const uint64_t rem = nbytes - off;
+    const uint64_t nwords = rem >> 2;
+    auto* d32 = reinterpret_cast<uint32_t*>(dst + off);
+    const auto* s32 = reinterpret_cast<const uint32_t*>(src + off);
+    for (uint64_t i = tid; i < nwords; i += stride) {
+      d32[i] = ld_global_cv_u32(s32 + i);
+    }
+    for (uint64_t i = off + (nwords << 2) + tid; i < nbytes; i += stride) {
+      dst[i] = ld_global_cv_u8(src + i);
+    }
+  } else if ((align & 3u) == 0u) {
     uint64_t nwords = nbytes >> 2;
     auto* d32 = reinterpret_cast<uint32_t*>(dst);
     const auto* s32 = reinterpret_cast<const uint32_t*>(src);
@@ -246,6 +288,121 @@ __device__ __forceinline__ void copy_bytes_cv(uint8_t* dst, const uint8_t* src,
       dst[i] = ld_global_cv_u8(src + i);
     }
   }
+}
+
+template <typename T>
+struct VecReduceTraits;
+
+template <>
+struct VecReduceTraits<__nv_bfloat16> {
+  static constexpr uint64_t kVec = 8;
+
+  __device__ __forceinline__ static void acc_u16x2(float& a0, float& a1, uint32_t word) {
+    a0 += __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(word & 0xffffu)));
+    a1 += __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(word >> 16)));
+  }
+
+  __device__ __forceinline__ static void accumulate(float acc[8], uint4 v) {
+    acc_u16x2(acc[0], acc[1], v.x);
+    acc_u16x2(acc[2], acc[3], v.y);
+    acc_u16x2(acc[4], acc[5], v.z);
+    acc_u16x2(acc[6], acc[7], v.w);
+  }
+
+  __device__ __forceinline__ static uint32_t pack_u16x2(float f0, float f1) {
+    uint32_t lo = static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(f0)));
+    uint32_t hi = static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(f1)));
+    return lo | (hi << 16);
+  }
+
+  __device__ __forceinline__ static uint4 pack(const float acc[8]) {
+    uint4 out;
+    out.x = pack_u16x2(acc[0], acc[1]);
+    out.y = pack_u16x2(acc[2], acc[3]);
+    out.z = pack_u16x2(acc[4], acc[5]);
+    out.w = pack_u16x2(acc[6], acc[7]);
+    return out;
+  }
+};
+
+template <>
+struct VecReduceTraits<__half> {
+  static constexpr uint64_t kVec = 8;
+
+  __device__ __forceinline__ static void acc_u16x2(float& a0, float& a1, uint32_t word) {
+    a0 += __half2float(__ushort_as_half(static_cast<uint16_t>(word & 0xffffu)));
+    a1 += __half2float(__ushort_as_half(static_cast<uint16_t>(word >> 16)));
+  }
+
+  __device__ __forceinline__ static void accumulate(float acc[8], uint4 v) {
+    acc_u16x2(acc[0], acc[1], v.x);
+    acc_u16x2(acc[2], acc[3], v.y);
+    acc_u16x2(acc[4], acc[5], v.z);
+    acc_u16x2(acc[6], acc[7], v.w);
+  }
+
+  __device__ __forceinline__ static uint32_t pack_u16x2(float f0, float f1) {
+    uint32_t lo = static_cast<uint32_t>(__half_as_ushort(__float2half_rn(f0)));
+    uint32_t hi = static_cast<uint32_t>(__half_as_ushort(__float2half_rn(f1)));
+    return lo | (hi << 16);
+  }
+
+  __device__ __forceinline__ static uint4 pack(const float acc[8]) {
+    uint4 out;
+    out.x = pack_u16x2(acc[0], acc[1]);
+    out.y = pack_u16x2(acc[2], acc[3]);
+    out.z = pack_u16x2(acc[4], acc[5]);
+    out.w = pack_u16x2(acc[6], acc[7]);
+    return out;
+  }
+};
+
+template <>
+struct VecReduceTraits<float> {
+  static constexpr uint64_t kVec = 4;
+
+  __device__ __forceinline__ static void accumulate(float acc[4], uint4 v) {
+    acc[0] += __uint_as_float(v.x);
+    acc[1] += __uint_as_float(v.y);
+    acc[2] += __uint_as_float(v.z);
+    acc[3] += __uint_as_float(v.w);
+  }
+
+  __device__ __forceinline__ static uint4 pack(const float acc[4]) {
+    uint4 out;
+    out.x = __float_as_uint(acc[0]);
+    out.y = __float_as_uint(acc[1]);
+    out.z = __float_as_uint(acc[2]);
+    out.w = __float_as_uint(acc[3]);
+    return out;
+  }
+};
+
+template <typename T, int N>
+__device__ __forceinline__ void reduce_vec128_step(
+    const T* input_base, const uint8_t* recv_slot, size_t slot_bytes,
+    uint64_t peer_elem_off, int self_rank, T* output, uint64_t vec_idx) {
+  using Traits = VecReduceTraits<T>;
+  constexpr int kVec = static_cast<int>(Traits::kVec);
+  float acc[kVec];
+#pragma unroll
+  for (int j = 0; j < kVec; ++j) acc[j] = 0.0f;
+  const uint4* in_v = reinterpret_cast<const uint4*>(input_base);
+  uint4* out_v = reinterpret_cast<uint4*>(output);
+  // Fixed rank order (0..N-1) guarantees 0-ULP bit identity with the scalar path.
+#pragma unroll
+  for (int r = 0; r < N; ++r) {
+    uint4 val;
+    if (r == self_rank) {
+      val = in_v[vec_idx];
+    } else {
+      const T* peer = reinterpret_cast<const T*>(recv_slot + static_cast<size_t>(r) * slot_bytes) +
+                      peer_elem_off;
+      val = ld_global_cv_v4_u32(reinterpret_cast<const uint4*>(peer) + vec_idx);
+    }
+    Traits::accumulate(acc, val);
+  }
+  out_v[vec_idx] = Traits::pack(acc);
 }
 
 template <typename T, int N>
@@ -264,8 +421,19 @@ __global__ __launch_bounds__(kBlockThreads) void uma_all_reduce_kernel(
   uma_publish_and_wait(ctl, seq, kOpAllReduce, nbytes);
 
   const uint8_t* recv_slot = recv_base + slot * (static_cast<size_t>(N) * slot_bytes);
+  constexpr uint64_t kVec = VecReduceTraits<T>::kVec;
+  const bool vec16 = ((reinterpret_cast<uintptr_t>(input) |
+                       reinterpret_cast<uintptr_t>(output)) & 15u) == 0u;
+  uint64_t tail_start = 0;
+  if (vec16) {
+    const uint64_t nvecs = numel / kVec;
+    for (uint64_t vi = tid; vi < nvecs; vi += stride) {
+      reduce_vec128_step<T, N>(input, recv_slot, slot_bytes, 0, self_rank, output, vi);
+    }
+    tail_start = nvecs * kVec;
+  }
   // Fixed rank-order (0..N-1) FP32 accumulation guarantees 0-ULP batch invariance.
-  for (uint64_t i = tid; i < numel; i += stride) {
+  for (uint64_t i = tail_start + tid; i < numel; i += stride) {
     float acc = 0.0f;
 #pragma unroll
     for (int r = 0; r < N; ++r) {
@@ -332,7 +500,20 @@ __global__ __launch_bounds__(kBlockThreads) void uma_reduce_scatter_kernel(
 
   const uint8_t* recv_slot = recv_base + slot * (static_cast<size_t>(N) * slot_bytes);
   const uint64_t self_off = static_cast<uint64_t>(self_rank) * chunk_numel;
-  for (uint64_t i = tid; i < chunk_numel; i += stride) {
+  constexpr uint64_t kVec = VecReduceTraits<T>::kVec;
+  const bool vec16 = ((reinterpret_cast<uintptr_t>(input + self_off) |
+                       reinterpret_cast<uintptr_t>(output) |
+                       static_cast<uintptr_t>(self_off * sizeof(T))) & 15u) == 0u;
+  uint64_t tail_start = 0;
+  if (vec16) {
+    const uint64_t nvecs = chunk_numel / kVec;
+    for (uint64_t vi = tid; vi < nvecs; vi += stride) {
+      reduce_vec128_step<T, N>(input + self_off, recv_slot, slot_bytes, self_off, self_rank,
+                               output, vi);
+    }
+    tail_start = nvecs * kVec;
+  }
+  for (uint64_t i = tail_start + tid; i < chunk_numel; i += stride) {
     float acc = 0.0f;
 #pragma unroll
     for (int r = 0; r < N; ++r) {
@@ -361,11 +542,25 @@ inline size_t single_cta_threshold_bytes() {
   return threshold;
 }
 
-inline int pick_grid_size(uint64_t nbytes, int max_ctas = 8) {
+inline int configured_max_ctas(int default_max = 32) {
+  static const int max_ctas = [default_max]() -> int {
+    const char* raw = std::getenv("VLLM_SPARK_TP_MAX_CTAS");
+    if (!raw || !raw[0]) return default_max;
+    char* end = nullptr;
+    long val = std::strtol(raw, &end, 10);
+    if (end == raw || val < 1) return default_max;
+    if (val > 64) val = 64;
+    return static_cast<int>(val);
+  }();
+  return max_ctas;
+}
+
+inline int pick_grid_size(uint64_t nbytes, int max_ctas = -1) {
   if (nbytes <= single_cta_threshold_bytes()) return 1;
+  const int cap = max_ctas > 0 ? max_ctas : configured_max_ctas();
   uint64_t est = (nbytes + (32 * 1024 - 1)) / (32 * 1024);
   if (est < 2) est = 2;
-  if (est > static_cast<uint64_t>(max_ctas)) est = static_cast<uint64_t>(max_ctas);
+  if (est > static_cast<uint64_t>(cap)) est = static_cast<uint64_t>(cap);
   return static_cast<int>(est);
 }
 
