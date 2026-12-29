@@ -37,10 +37,51 @@ def _collect_cuda_info() -> dict[str, Any]:
     }
 
 
+def _collect_vllm_info() -> dict[str, Any]:
+    import importlib.metadata
+
+    try:
+        eps = importlib.metadata.entry_points(group="vllm.general_plugins")
+        ep_names = sorted(ep.name for ep in eps)
+    except Exception:
+        ep_names = []
+
+    info: dict[str, Any] = {
+        "installed": False,
+        "plugin_entry_point": "spark_tp" in ep_names,
+        "rdma_hook_ok": False,
+        "flex_hook_ok": False,
+    }
+    try:
+        import vllm
+
+        info["installed"] = True
+        info["version"] = getattr(vllm, "__version__", "unknown")
+    except Exception as exc:
+        info["error"] = str(exc)
+        return info
+
+    try:
+        from vllm_spark_tp.uma_rdma.vllm_hook import install as install_rdma
+
+        info["rdma_hook_ok"] = bool(install_rdma())
+    except Exception as exc:
+        info["rdma_hook_error"] = str(exc)
+
+    try:
+        from vllm_spark_tp.flex_tp.vllm_hook import install as install_flex
+
+        info["flex_hook_ok"] = bool(install_flex())
+    except Exception as exc:
+        info["flex_hook_error"] = str(exc)
+    return info
+
+
 def run_doctor(
     *,
     tp_size: int = 3,
     probe_mr: bool = False,
+    check_vllm: bool = False,
     sysfs_ib_root: str = "/sys/class/infiniband",
     sysfs_net_root: str = "/sys/class/net",
     sysfs_cpu_root: str = "/sys/devices/system/cpu",
@@ -90,8 +131,12 @@ def run_doctor(
             except Exception as exc:
                 mr_probe = {"hca_name": target_hca, "ok": False, "error": str(exc)}
 
+    vllm_info = _collect_vllm_info() if check_vllm else None
+    if vllm_info is not None and not vllm_info.get("installed"):
+        warnings.append("vLLM is not importable in this environment.")
+
     recommended_env = build_recommended_env(tp_size=tp_size, hca_infos=hcas)
-    return {
+    report: dict[str, Any] = {
         "version": __version__,
         "tp_size": tp_size,
         "cuda": cuda,
@@ -101,6 +146,9 @@ def run_doctor(
         "warnings": warnings,
         "recommended_env": recommended_env,
     }
+    if vllm_info is not None:
+        report["vllm"] = vllm_info
+    return report
 
 
 def format_doctor_report(report: dict[str, Any]) -> str:
@@ -154,6 +202,23 @@ def format_doctor_report(report: dict[str, Any]) -> str:
                 f"({probe.get('error', 'unknown error')})"
             )
 
+    if report.get("vllm") is not None:
+        lines.append("")
+        vi = report["vllm"]
+        if vi.get("installed"):
+            lines.append(
+                f"vLLM integration: v{vi.get('version')} "
+                f"(entry_point={vi.get('plugin_entry_point')}, "
+                f"rdma_hook={vi.get('rdma_hook_ok')}, "
+                f"flex_hook={vi.get('flex_hook_ok')})"
+            )
+            lines.append(
+                f"  Example: vllm serve <model> --tensor-parallel-size {report['tp_size']} "
+                "--enforce-eager"
+            )
+        else:
+            lines.append(f"vLLM integration: unavailable ({vi.get('error', 'not installed')})")
+
     if report["warnings"]:
         lines.append("")
         lines.append("Warnings:")
@@ -192,6 +257,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run a live mlx5 ibv_reg_mr / QP probe against the first available HCA.",
     )
+    doc.add_argument(
+        "--check-vllm",
+        action="store_true",
+        help="Check vLLM version, plugin entry point, and Flex-TP/UMA RDMA hook installation.",
+    )
     doc.add_argument("--sysfs-ib-root", default="/sys/class/infiniband", help=argparse.SUPPRESS)
     doc.add_argument("--sysfs-net-root", default="/sys/class/net", help=argparse.SUPPRESS)
     doc.add_argument("--sysfs-cpu-root", default="/sys/devices/system/cpu", help=argparse.SUPPRESS)
@@ -207,6 +277,7 @@ def main(argv: list[str] | None = None) -> int:
         report = run_doctor(
             tp_size=args.tp,
             probe_mr=args.probe_mr,
+            check_vllm=args.check_vllm,
             sysfs_ib_root=args.sysfs_ib_root,
             sysfs_net_root=args.sysfs_net_root,
             sysfs_cpu_root=args.sysfs_cpu_root,

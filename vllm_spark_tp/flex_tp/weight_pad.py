@@ -7,21 +7,43 @@ import torch
 from .geometry import FlexTPGeometry
 
 
-def pad_q_weight(weight: torch.Tensor, geom: FlexTPGeometry) -> torch.Tensor:
-    """Zero-pad Q projection output rows [H_q * D, ...] -> [H_q_pad * D, ...]."""
+def _alloc_pad(
+    ref: torch.Tensor,
+    shape: tuple[int, ...],
+    pad_value: float = 0.0,
+) -> torch.Tensor:
+    """Allocate a padded tensor matching `ref`'s dtype/device (unit 1.0 safe for FP8/NVFP4)."""
+    if pad_value == 0.0:
+        return ref.new_zeros(shape)
+    fill = torch.tensor(pad_value, dtype=ref.dtype, device=ref.device)
+    return torch.full(shape, fill, dtype=ref.dtype, device=ref.device)
+
+
+def pad_q_weight(
+    weight: torch.Tensor,
+    geom: FlexTPGeometry,
+    *,
+    pad_value: float = 0.0,
+) -> torch.Tensor:
+    """Pad Q projection output rows [H_q * D, ...] -> [H_q_pad * D, ...]."""
     real_rows = geom.num_q_heads * geom.head_dim
     pad_rows = geom.padded_q_heads * geom.head_dim
     if pad_rows == real_rows:
         return weight
     if weight.shape[0] != real_rows:
         raise ValueError(f"Expected Q weight dim 0 == {real_rows}, got {weight.shape[0]}")
-    out = weight.new_zeros((pad_rows,) + weight.shape[1:])
+    out = _alloc_pad(weight, (pad_rows,) + weight.shape[1:], pad_value=pad_value)
     out[:real_rows].copy_(weight)
     return out
 
 
-def pad_kv_weight(weight: torch.Tensor, geom: FlexTPGeometry) -> torch.Tensor:
-    """Repeat each KV head by kv_dup_factor, then zero-pad to padded_kv_heads * head_dim."""
+def pad_kv_weight(
+    weight: torch.Tensor,
+    geom: FlexTPGeometry,
+    *,
+    pad_value: float = 0.0,
+) -> torch.Tensor:
+    """Repeat each KV head by kv_dup_factor, then pad to padded_kv_heads * head_dim."""
     real_rows = geom.num_kv_heads * geom.head_dim
     pad_rows = geom.padded_kv_heads * geom.head_dim
     if weight.shape[0] == pad_rows and geom.kv_dup_factor == 1:
@@ -36,12 +58,17 @@ def pad_kv_weight(weight: torch.Tensor, geom: FlexTPGeometry) -> torch.Tensor:
         eff = weight
     if eff.shape[0] == pad_rows:
         return eff
-    out = weight.new_zeros((pad_rows,) + weight.shape[1:])
+    out = _alloc_pad(weight, (pad_rows,) + weight.shape[1:], pad_value=pad_value)
     out[: eff.shape[0]].copy_(eff)
     return out
 
 
-def pad_qkv_packed(qkv_weight: torch.Tensor, geom: FlexTPGeometry) -> torch.Tensor:
+def pad_qkv_packed(
+    qkv_weight: torch.Tensor,
+    geom: FlexTPGeometry,
+    *,
+    pad_value: float = 0.0,
+) -> torch.Tensor:
     """Transform a packed [Q; K; V] weight tensor to the padded virtual geometry."""
     q_rows = geom.num_q_heads * geom.head_dim
     kv_rows = geom.num_kv_heads * geom.head_dim
@@ -53,20 +80,29 @@ def pad_qkv_packed(qkv_weight: torch.Tensor, geom: FlexTPGeometry) -> torch.Tens
     k = qkv_weight[q_rows : q_rows + kv_rows]
     v = qkv_weight[q_rows + kv_rows :]
     return torch.cat(
-        [pad_q_weight(q, geom), pad_kv_weight(k, geom), pad_kv_weight(v, geom)],
+        [
+            pad_q_weight(q, geom, pad_value=pad_value),
+            pad_kv_weight(k, geom, pad_value=pad_value),
+            pad_kv_weight(v, geom, pad_value=pad_value),
+        ],
         dim=0,
     )
 
 
-def pad_o_proj_weight(weight: torch.Tensor, geom: FlexTPGeometry) -> torch.Tensor:
-    """Zero-pad O projection input columns [hidden, H_q * D] -> [hidden, H_q_pad * D]."""
+def pad_o_proj_weight(
+    weight: torch.Tensor,
+    geom: FlexTPGeometry,
+    *,
+    pad_value: float = 0.0,
+) -> torch.Tensor:
+    """Pad O projection input columns [hidden, H_q * D] -> [hidden, H_q_pad * D]."""
     real_cols = geom.num_q_heads * geom.head_dim
     pad_cols = geom.padded_q_heads * geom.head_dim
     if pad_cols == real_cols:
         return weight
     if weight.shape[1] != real_cols:
         raise ValueError(f"Expected o_proj dim 1 == {real_cols}, got {weight.shape[1]}")
-    out = weight.new_zeros((weight.shape[0], pad_cols))
+    out = _alloc_pad(weight, (weight.shape[0], pad_cols), pad_value=pad_value)
     out[:, :real_cols].copy_(weight)
     return out
 
@@ -76,8 +112,9 @@ def pad_gate_up_weight(
     geom: FlexTPGeometry,
     *,
     is_merged: bool = False,
+    pad_value: float = 0.0,
 ) -> torch.Tensor:
-    """Zero-pad MLP gate/up projection rows to padded_intermediate_size (per half if merged)."""
+    """Pad MLP gate/up projection rows to padded_intermediate_size (per half if merged)."""
     real_i = geom.intermediate_size
     pad_i = geom.padded_intermediate_size
     if pad_i == real_i:
@@ -87,26 +124,119 @@ def pad_gate_up_weight(
             raise ValueError(
                 f"Expected merged gate_up dim 0 == {2 * real_i}, got {weight.shape[0]}"
             )
-        gate = pad_gate_up_weight(weight[:real_i], geom, is_merged=False)
-        up = pad_gate_up_weight(weight[real_i:], geom, is_merged=False)
+        gate = pad_gate_up_weight(weight[:real_i], geom, is_merged=False, pad_value=pad_value)
+        up = pad_gate_up_weight(weight[real_i:], geom, is_merged=False, pad_value=pad_value)
         return torch.cat([gate, up], dim=0)
     if weight.shape[0] != real_i:
         raise ValueError(f"Expected gate/up dim 0 == {real_i}, got {weight.shape[0]}")
-    out = weight.new_zeros((pad_i,) + weight.shape[1:])
+    out = _alloc_pad(weight, (pad_i,) + weight.shape[1:], pad_value=pad_value)
     out[:real_i].copy_(weight)
     return out
 
 
-def pad_down_proj_weight(weight: torch.Tensor, geom: FlexTPGeometry) -> torch.Tensor:
-    """Zero-pad MLP down_proj input columns [hidden, I] -> [hidden, I_pad]."""
+def pad_down_proj_weight(
+    weight: torch.Tensor,
+    geom: FlexTPGeometry,
+    *,
+    pad_value: float = 0.0,
+) -> torch.Tensor:
+    """Pad MLP down_proj input columns [hidden, I] -> [hidden, I_pad]."""
     real_i = geom.intermediate_size
     pad_i = geom.padded_intermediate_size
     if pad_i == real_i:
         return weight
     if weight.shape[1] != real_i:
         raise ValueError(f"Expected down_proj dim 1 == {real_i}, got {weight.shape[1]}")
-    out = weight.new_zeros((weight.shape[0], pad_i))
+    out = _alloc_pad(weight, (weight.shape[0], pad_i), pad_value=pad_value)
     out[:, :real_i].copy_(weight)
+    return out
+
+
+def pad_packed_cols_weight(
+    weight: torch.Tensor,
+    *,
+    real_cols: int,
+    padded_cols: int,
+    pack_factor: int = 2,
+    pad_value: float = 0.0,
+) -> torch.Tensor:
+    """Pad packed dim-1 tensors (e.g. NVFP4 uint8 weights or block-16 scales)."""
+    if real_cols % pack_factor != 0 or padded_cols % pack_factor != 0:
+        raise ValueError(
+            f"Columns must be divisible by pack_factor={pack_factor}, "
+            f"got real_cols={real_cols}, padded_cols={padded_cols}"
+        )
+    real_c = real_cols // pack_factor
+    pad_c = padded_cols // pack_factor
+    if weight.shape[1] != real_c:
+        raise ValueError(f"Expected dim 1 == {real_c}, got {weight.shape[1]}")
+    if pad_c == real_c:
+        return weight
+    out = _alloc_pad(weight, (weight.shape[0], pad_c) + weight.shape[2:], pad_value=pad_value)
+    out[:, :real_c].copy_(weight)
+    return out
+
+
+def pad_block_scale_rows(
+    scale: torch.Tensor,
+    *,
+    real_rows: int,
+    padded_rows: int,
+    block_size: int = 128,
+    kv_dup_factor: int = 1,
+    num_kv_heads: int | None = None,
+    head_dim: int | None = None,
+) -> torch.Tensor:
+    """Pad dim 0 of FP8 block-quantized `weight_scale_inv` with unit scale 1.0."""
+    s_real_r = (real_rows + block_size - 1) // block_size
+    s_pad_r = (padded_rows + block_size - 1) // block_size
+    if scale.shape[0] != s_real_r:
+        raise ValueError(f"Expected block-scale dim 0 == {s_real_r}, got {scale.shape[0]}")
+
+    eff = scale
+    if kv_dup_factor > 1:
+        if num_kv_heads is None or head_dim is None or real_rows != num_kv_heads * head_dim:
+            raise ValueError(
+                "kv_dup_factor > 1 requires num_kv_heads and head_dim with "
+                "real_rows == num_kv_heads * head_dim"
+            )
+        if head_dim % block_size != 0:
+            raise ValueError(
+                f"Cannot duplicate KV head block scales when head_dim ({head_dim}) "
+                f"is not divisible by block_size ({block_size})"
+            )
+        blocks_per_head = head_dim // block_size
+        eff = (
+            scale.view(num_kv_heads, blocks_per_head, *scale.shape[1:])
+            .repeat_interleave(kv_dup_factor, dim=0)
+            .reshape(num_kv_heads * kv_dup_factor * blocks_per_head, *scale.shape[1:])
+        )
+
+    if eff.shape[0] == s_pad_r:
+        return eff
+    if s_pad_r < eff.shape[0]:
+        raise ValueError(f"Padded block-scale rows ({s_pad_r}) < effective ({eff.shape[0]})")
+    out = _alloc_pad(scale, (s_pad_r,) + scale.shape[1:], pad_value=1.0)
+    out[: eff.shape[0]].copy_(eff)
+    return out
+
+
+def pad_block_scale_cols(
+    scale: torch.Tensor,
+    *,
+    real_cols: int,
+    padded_cols: int,
+    block_size: int = 128,
+) -> torch.Tensor:
+    """Pad dim 1 of FP8 block-quantized `weight_scale_inv` with unit scale 1.0."""
+    s_real_c = (real_cols + block_size - 1) // block_size
+    s_pad_c = (padded_cols + block_size - 1) // block_size
+    if scale.shape[1] != s_real_c:
+        raise ValueError(f"Expected block-scale dim 1 == {s_real_c}, got {scale.shape[1]}")
+    if s_pad_c == s_real_c:
+        return scale
+    out = _alloc_pad(scale, (scale.shape[0], s_pad_c) + scale.shape[2:], pad_value=1.0)
+    out[:, :s_real_c].copy_(scale)
     return out
 
 

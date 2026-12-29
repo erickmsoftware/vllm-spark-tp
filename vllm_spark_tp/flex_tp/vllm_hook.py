@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from typing import Any
 
@@ -10,10 +11,13 @@ import torch.nn.functional as F
 
 from .geometry import FlexTPGeometry, compute_flex_tp_geometry
 from .weight_pad import (
+    pad_block_scale_cols,
+    pad_block_scale_rows,
     pad_down_proj_weight,
     pad_gate_up_weight,
     pad_kv_weight,
     pad_o_proj_weight,
+    pad_packed_cols_weight,
     pad_q_weight,
     pad_qkv_packed,
 )
@@ -88,8 +92,70 @@ def apply_virtual_config(hf_config: Any, tp_size: int, quant_block_size: int = 1
     return geom
 
 
+def infer_quant_block_size(hf_config: Any) -> int:
+    """Infer the quantization block/group alignment needed for Flex-TP MLP padding."""
+    qcfg = getattr(hf_config, "quantization_config", None)
+    if qcfg is None:
+        return 1
+
+    def _get(key: str) -> Any:
+        if isinstance(qcfg, dict):
+            return qcfg.get(key)
+        return getattr(qcfg, key, None)
+
+    wbs = _get("weight_block_size")
+    if isinstance(wbs, (list, tuple)) and wbs:
+        vals = [int(x) for x in wbs if int(x) > 1]
+        if vals:
+            return max(vals)
+
+    gs = _get("group_size")
+    if isinstance(gs, int) and gs > 1:
+        return gs
+
+    quant_method = str(_get("quant_method") or "").lower()
+    quant_algo = str(_get("quant_algo") or "").lower()
+    if (
+        quant_method in ("nvfp4", "fp4", "modelopt_fp4")
+        or (quant_method == "modelopt" and "fp4" in quant_algo)
+        or "nvfp4" in quant_algo
+    ):
+        return 16
+    if quant_method == "fp8" and (
+        _get("block_size") is not None or _get("weight_block_size") is not None
+    ):
+        bs = _get("block_size")
+        return int(bs) if isinstance(bs, int) and bs > 1 else 128
+    return 1
+
+
+def _maybe_apply_vllm_config(vllm_cfg: Any) -> None:
+    parallel_cfg = getattr(vllm_cfg, "parallel_config", None)
+    model_cfg = getattr(vllm_cfg, "model_config", None)
+    hf_cfg = getattr(model_cfg, "hf_config", None) if model_cfg is not None else None
+    hf_text_cfg = getattr(model_cfg, "hf_text_config", None) if model_cfg is not None else None
+    tp_size = int(getattr(parallel_cfg, "tensor_parallel_size", 1))
+    model_type = str(
+        getattr(hf_text_cfg, "model_type", None) or getattr(hf_cfg, "model_type", "")
+    ).lower()
+    if tp_size <= 1 or hf_cfg is None or model_type not in SUPPORTED_ARCHITECTURES:
+        return
+
+    qbs = infer_quant_block_size(hf_cfg)
+    if qbs == 1 and hf_text_cfg is not None and hf_text_cfg is not hf_cfg:
+        qbs = infer_quant_block_size(hf_text_cfg)
+
+    geom = apply_virtual_config(hf_cfg, tp_size, quant_block_size=qbs)
+    if hf_text_cfg is not None and hf_text_cfg is not hf_cfg:
+        apply_virtual_config(hf_text_cfg, tp_size, quant_block_size=qbs)
+
+    if geom.needs_padding and model_cfg is not None and hasattr(model_cfg, "get_model_arch_config"):
+        with contextlib.suppress(AttributeError):
+            model_cfg.model_arch_config = model_cfg.get_model_arch_config()
+
+
 def wrap_vllm_config_cls(vllm_config_cls: type[Any]) -> bool:
-    """Wrap VllmConfig idempotently to apply virtual padding for supported architectures."""
+    """Wrap VllmConfig idempotently to pad BEFORE verify_with_parallel_config runs."""
     if getattr(vllm_config_cls, "_spark_flex_tp_config_wrapped", False):
         return False
 
@@ -97,14 +163,12 @@ def wrap_vllm_config_cls(vllm_config_cls: type[Any]) -> bool:
     orig_hook = getattr(vllm_config_cls, hook_name)
 
     def wrapped_hook(self: Any, *args: Any, **kwargs: Any) -> Any:
+        # In vLLM 0.30+, VllmConfig.__post_init__ verifies num_heads % tp_size
+        # inside orig_hook, so virtual padding must run before orig_hook.
+        _maybe_apply_vllm_config(self)
         result = orig_hook(self, *args, **kwargs)
-        parallel_cfg = getattr(self, "parallel_config", None)
-        model_cfg = getattr(self, "model_config", None)
-        hf_cfg = getattr(model_cfg, "hf_config", None) if model_cfg is not None else None
-        tp_size = int(getattr(parallel_cfg, "tensor_parallel_size", 1))
-        model_type = str(getattr(hf_cfg, "model_type", "")).lower()
-        if tp_size > 1 and hf_cfg is not None and model_type in SUPPORTED_ARCHITECTURES:
-            apply_virtual_config(hf_cfg, tp_size)
+        # Fallback for mock/custom classes that populate model_config in orig_hook.
+        _maybe_apply_vllm_config(self)
         return result
 
     setattr(vllm_config_cls, hook_name, wrapped_hook)
@@ -112,72 +176,278 @@ def wrap_vllm_config_cls(vllm_config_cls: type[Any]) -> bool:
     return True
 
 
+_SCALE_DTYPES = (torch.float32, torch.bfloat16, torch.float16, torch.float8_e4m3fn)
+
+
+def _is_scale_param(
+    param: Any,
+    layer: Any = None,
+    loaded_weight: torch.Tensor | None = None,
+) -> bool:
+    if param is not None:
+        if type(param).__name__.find("Scale") != -1:
+            return True
+        if getattr(param, "is_scale", False) or getattr(param, "_is_scale", False):
+            return True
+    if (
+        layer is not None
+        and getattr(layer, "weight_block_size", None) is not None
+        and loaded_weight is not None
+        and loaded_weight.dtype in _SCALE_DTYPES
+    ):
+        return False
+    return False
+
+
+def _layer_block_size(layer: Any) -> tuple[int, int] | None:
+    wbs = getattr(layer, "weight_block_size", None)
+    if isinstance(wbs, (list, tuple)) and len(wbs) == 2:
+        return int(wbs[0]), int(wbs[1])
+    return None
+
+
+def _ceil_div(a: int, b: int) -> int:
+    return (a + b - 1) // b
+
+
+def _transform_qkv_weight(
+    layer: Any,
+    param: Any,
+    loaded_weight: torch.Tensor,
+    loaded_shard_id: str | None,
+    geom: FlexTPGeometry,
+) -> torch.Tensor:
+    if loaded_weight.ndim == 0 or loaded_weight.numel() == 1:
+        return loaded_weight
+
+    real_q = geom.num_q_heads * geom.head_dim
+    pad_q = geom.padded_q_heads * geom.head_dim
+    real_kv = geom.num_kv_heads * geom.head_dim
+    pad_kv = geom.padded_kv_heads * geom.head_dim
+    is_scale = _is_scale_param(param, layer, loaded_weight)
+    wbs = _layer_block_size(layer)
+
+    if wbs is not None and is_scale and loaded_weight.ndim >= 2:
+        br = wbs[0]
+        sq = _ceil_div(real_q, br)
+        skv = _ceil_div(real_kv, br)
+        if loaded_shard_id == "q" and loaded_weight.shape[0] == sq:
+            return pad_block_scale_rows(
+                loaded_weight, real_rows=real_q, padded_rows=pad_q, block_size=br
+            )
+        if loaded_shard_id in ("k", "v") and loaded_weight.shape[0] == skv:
+            return pad_block_scale_rows(
+                loaded_weight,
+                real_rows=real_kv,
+                padded_rows=pad_kv,
+                block_size=br,
+                kv_dup_factor=geom.kv_dup_factor,
+                num_kv_heads=geom.num_kv_heads,
+                head_dim=geom.head_dim,
+            )
+        if loaded_shard_id is None and loaded_weight.shape[0] == sq + 2 * skv:
+            qs = pad_block_scale_rows(
+                loaded_weight[:sq], real_rows=real_q, padded_rows=pad_q, block_size=br
+            )
+            ks = pad_block_scale_rows(
+                loaded_weight[sq : sq + skv],
+                real_rows=real_kv,
+                padded_rows=pad_kv,
+                block_size=br,
+                kv_dup_factor=geom.kv_dup_factor,
+                num_kv_heads=geom.num_kv_heads,
+                head_dim=geom.head_dim,
+            )
+            vs = pad_block_scale_rows(
+                loaded_weight[sq + skv :],
+                real_rows=real_kv,
+                padded_rows=pad_kv,
+                block_size=br,
+                kv_dup_factor=geom.kv_dup_factor,
+                num_kv_heads=geom.num_kv_heads,
+                head_dim=geom.head_dim,
+            )
+            return torch.cat([qs, ks, vs], dim=0)
+        return loaded_weight
+
+    pad_val = 1.0 if is_scale else 0.0
+    if loaded_shard_id == "q" and loaded_weight.shape[0] == real_q:
+        return pad_q_weight(loaded_weight, geom, pad_value=pad_val)
+    if loaded_shard_id in ("k", "v") and loaded_weight.shape[0] == real_kv:
+        return pad_kv_weight(loaded_weight, geom, pad_value=pad_val)
+    if loaded_shard_id is None and loaded_weight.shape[0] == real_q + 2 * real_kv:
+        return pad_qkv_packed(loaded_weight, geom, pad_value=pad_val)
+    return loaded_weight
+
+
+def _transform_merged_weight(
+    layer: Any,
+    param: Any,
+    loaded_weight: torch.Tensor,
+    loaded_shard_id: Any,
+    geom: FlexTPGeometry,
+) -> torch.Tensor:
+    if loaded_weight.ndim == 0 or loaded_weight.numel() == 1:
+        return loaded_weight
+
+    real_i = geom.intermediate_size
+    pad_i = geom.padded_intermediate_size
+    is_scale = _is_scale_param(param, layer, loaded_weight)
+    wbs = _layer_block_size(layer)
+
+    if wbs is not None and is_scale and loaded_weight.ndim >= 2:
+        br = wbs[0]
+        si = _ceil_div(real_i, br)
+        if loaded_shard_id is None and loaded_weight.shape[0] == 2 * si:
+            g_s = pad_block_scale_rows(
+                loaded_weight[:si], real_rows=real_i, padded_rows=pad_i, block_size=br
+            )
+            u_s = pad_block_scale_rows(
+                loaded_weight[si:], real_rows=real_i, padded_rows=pad_i, block_size=br
+            )
+            return torch.cat([g_s, u_s], dim=0)
+        if loaded_weight.shape[0] == si:
+            return pad_block_scale_rows(
+                loaded_weight, real_rows=real_i, padded_rows=pad_i, block_size=br
+            )
+        return loaded_weight
+
+    pad_val = 1.0 if is_scale else 0.0
+    if loaded_shard_id is None and loaded_weight.shape[0] == 2 * real_i:
+        return pad_gate_up_weight(loaded_weight, geom, is_merged=True, pad_value=pad_val)
+    if loaded_weight.shape[0] == real_i:
+        return pad_gate_up_weight(loaded_weight, geom, is_merged=False, pad_value=pad_val)
+    return loaded_weight
+
+
+def _transform_row_weight(
+    layer: Any,
+    param: Any,
+    loaded_weight: torch.Tensor,
+    geom: FlexTPGeometry,
+) -> torch.Tensor:
+    if loaded_weight.ndim < 2 or loaded_weight.numel() == 1:
+        return loaded_weight
+
+    real_q = geom.num_q_heads * geom.head_dim
+    pad_q = geom.padded_q_heads * geom.head_dim
+    real_i = geom.intermediate_size
+    pad_i = geom.padded_intermediate_size
+    is_scale = _is_scale_param(param, layer, loaded_weight)
+    wbs = _layer_block_size(layer)
+
+    if wbs is not None and is_scale:
+        bc = wbs[1]
+        if loaded_weight.shape[1] == _ceil_div(real_q, bc):
+            return pad_block_scale_cols(
+                loaded_weight, real_cols=real_q, padded_cols=pad_q, block_size=bc
+            )
+        if loaded_weight.shape[1] == _ceil_div(real_i, bc):
+            return pad_block_scale_cols(
+                loaded_weight, real_cols=real_i, padded_cols=pad_i, block_size=bc
+            )
+        return loaded_weight
+
+    if loaded_weight.shape[1] == real_q:
+        return pad_o_proj_weight(loaded_weight, geom, pad_value=1.0 if is_scale else 0.0)
+    if loaded_weight.shape[1] == real_i:
+        return pad_down_proj_weight(loaded_weight, geom, pad_value=1.0 if is_scale else 0.0)
+
+    if loaded_weight.dtype == torch.uint8:
+        if real_q % 2 == 0 and loaded_weight.shape[1] == real_q // 2:
+            return pad_packed_cols_weight(
+                loaded_weight, real_cols=real_q, padded_cols=pad_q, pack_factor=2, pad_value=0.0
+            )
+        if real_i % 2 == 0 and loaded_weight.shape[1] == real_i // 2:
+            return pad_packed_cols_weight(
+                loaded_weight, real_cols=real_i, padded_cols=pad_i, pack_factor=2, pad_value=0.0
+            )
+
+    if is_scale:
+        if real_q % 16 == 0 and loaded_weight.shape[1] == real_q // 16:
+            return pad_packed_cols_weight(
+                loaded_weight, real_cols=real_q, padded_cols=pad_q, pack_factor=16, pad_value=1.0
+            )
+        if real_i % 16 == 0 and loaded_weight.shape[1] == real_i // 16:
+            return pad_packed_cols_weight(
+                loaded_weight, real_cols=real_i, padded_cols=pad_i, pack_factor=16, pad_value=1.0
+            )
+    return loaded_weight
+
+
 def wrap_linear_weight_loaders(
     qkv_cls: type[Any],
     merged_cls: type[Any],
     row_cls: type[Any],
 ) -> bool:
-    """Wrap vLLM parallel linear weight loaders to pad unpadded checkpoint weights on load."""
+    """Wrap vLLM parallel linear `weight_loader` and `weight_loader_v2` idempotently."""
     if getattr(qkv_cls, "_spark_flex_tp_wrapped", False):
         return False
-
-    orig_qkv_loader = qkv_cls.weight_loader
-    orig_merged_loader = merged_cls.weight_loader
-    orig_row_loader = row_cls.weight_loader
 
     def _resolve_geom(layer: Any) -> FlexTPGeometry | None:
         return getattr(layer, "_spark_flex_tp_geom", None) or _ACTIVE_GEOMETRY
 
-    def qkv_weight_loader(
-        self: Any,
-        param: Any,
-        loaded_weight: torch.Tensor,
-        loaded_shard_id: str | None = None,
-    ) -> Any:
-        geom = _resolve_geom(self)
-        if geom is not None:
-            if loaded_shard_id == "q":
-                loaded_weight = pad_q_weight(loaded_weight, geom)
-            elif loaded_shard_id in ("k", "v"):
-                loaded_weight = pad_kv_weight(loaded_weight, geom)
-            elif (
-                loaded_shard_id is None
-                and loaded_weight.shape[0]
-                == (geom.num_q_heads + 2 * geom.num_kv_heads) * geom.head_dim
-            ):
-                loaded_weight = pad_qkv_packed(loaded_weight, geom)
-        return orig_qkv_loader(self, param, loaded_weight, loaded_shard_id)
+    for attr_name in ("weight_loader", "weight_loader_v2"):
+        if hasattr(qkv_cls, attr_name):
+            orig_qkv = getattr(qkv_cls, attr_name)
 
-    def merged_weight_loader(
-        self: Any,
-        param: Any,
-        loaded_weight: torch.Tensor,
-        loaded_shard_id: Any = None,
-    ) -> Any:
-        geom = _resolve_geom(self)
-        if geom is not None:
-            if loaded_shard_id is None and loaded_weight.shape[0] == 2 * geom.intermediate_size:
-                loaded_weight = pad_gate_up_weight(loaded_weight, geom, is_merged=True)
-            elif loaded_weight.shape[0] == geom.intermediate_size:
-                loaded_weight = pad_gate_up_weight(loaded_weight, geom, is_merged=False)
-        return orig_merged_loader(self, param, loaded_weight, loaded_shard_id)
+            def _make_qkv(fn: Any):
+                def _loader(
+                    self: Any,
+                    param: Any,
+                    loaded_weight: torch.Tensor,
+                    loaded_shard_id: str | None = None,
+                ) -> Any:
+                    geom = _resolve_geom(self)
+                    if geom is not None:
+                        loaded_weight = _transform_qkv_weight(
+                            self, param, loaded_weight, loaded_shard_id, geom
+                        )
+                    return fn(self, param, loaded_weight, loaded_shard_id)
 
-    def row_weight_loader(
-        self: Any,
-        param: Any,
-        loaded_weight: torch.Tensor,
-    ) -> Any:
-        geom = _resolve_geom(self)
-        if geom is not None and loaded_weight.ndim >= 2:
-            if loaded_weight.shape[1] == geom.num_q_heads * geom.head_dim:
-                loaded_weight = pad_o_proj_weight(loaded_weight, geom)
-            elif loaded_weight.shape[1] == geom.intermediate_size:
-                loaded_weight = pad_down_proj_weight(loaded_weight, geom)
-        return orig_row_loader(self, param, loaded_weight)
+                return _loader
 
-    qkv_cls.weight_loader = qkv_weight_loader
-    merged_cls.weight_loader = merged_weight_loader
-    row_cls.weight_loader = row_weight_loader
+            setattr(qkv_cls, attr_name, _make_qkv(orig_qkv))
+
+        if hasattr(merged_cls, attr_name):
+            orig_mrg = getattr(merged_cls, attr_name)
+
+            def _make_mrg(fn: Any):
+                def _loader(
+                    self: Any,
+                    param: Any,
+                    loaded_weight: torch.Tensor,
+                    loaded_shard_id: Any = None,
+                ) -> Any:
+                    geom = _resolve_geom(self)
+                    if geom is not None:
+                        loaded_weight = _transform_merged_weight(
+                            self, param, loaded_weight, loaded_shard_id, geom
+                        )
+                    return fn(self, param, loaded_weight, loaded_shard_id)
+
+                return _loader
+
+            setattr(merged_cls, attr_name, _make_mrg(orig_mrg))
+
+        if hasattr(row_cls, attr_name):
+            orig_row = getattr(row_cls, attr_name)
+
+            def _make_row(fn: Any):
+                def _loader(
+                    self: Any,
+                    param: Any,
+                    loaded_weight: torch.Tensor,
+                ) -> Any:
+                    geom = _resolve_geom(self)
+                    if geom is not None:
+                        loaded_weight = _transform_row_weight(self, param, loaded_weight, geom)
+                    return fn(self, param, loaded_weight)
+
+                return _loader
+
+            setattr(row_cls, attr_name, _make_row(orig_row))
+
     qkv_cls._spark_flex_tp_wrapped = True
     return True
 

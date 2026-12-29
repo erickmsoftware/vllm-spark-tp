@@ -96,7 +96,8 @@ From [`results/gb10_roce_tp3_flex_layer.json`](results/gb10_roce_tp3_flex_layer.
 ## Single-Node Validation Status (Standalone GB10, `SM121`, CUDA `13.4` / `PyTorch 2.14.1+cu130`)
 
 ### Test Suite & Hardware Probes
-- **`pytest -q`:** **`187 passed`** (`ruff check .` & `ruff format --check .` clean; includes `vllm-spark-tp doctor` CLI tests + 2-layer `BF16` / `FP8` block-128 / `NVFP4` E2M1 block-16 `Flex-TP TP=3` logit-parity tests across Llama-3 `32/8` and Qwen3 `64/4` `kv_dup=2`)
+- **`pytest -q` (`v0.3.0`):** `53 passed` on macOS CPU; `56 passed` on GB10 CPU (`CUDA_VISIBLE_DEVICES=""`, including `ibverbs` ABI `static_assert` + `dlopen` + new `vllm_real_integration` tests; `v0.2.0` full CUDA+UMA run was `187 passed` on standalone GB10 prior to live services occupying unified memory); real `vllm 0.30.0` `VllmConfig` `TP=3` pre-verification confirmed (fails unhooked on `8 % 3 != 0`; passes with `flex_tp` across `none`/`fp8`/`modelopt` aligning MLP to `3`/`384`/`48`).
+- **`vllm-spark-tp doctor --tp 3 --check-vllm`:** Verified on GB10 (`vLLM integration: v0.30.0`, `rdma_hook=True`, `flex_hook=True`).
 - **`csrc/ibverbs_abi.h`:** 100% `static_assert` match against system `<infiniband/verbs.h>` (`aarch64` LP64)
 - **Live `mlx5` UMA MR probe (`rocep1s0f0`):** `ok: true`, `lkey/rkey: 23301`, **`relaxed_ordering: true`**, `qp_created: true`, `max_inline_data: 316`
 - **CUDA Graph ring-wrap test:** `32` consecutive replays (`4×` full wraps of `kNumSlots = 8`) across `N = 2, 3, 4` with changing payloads — `0-ULP` rank-identical SHA-256 on every replay
@@ -144,8 +145,11 @@ From [`results/gb10_flex_tp_equiv.json`](results/gb10_flex_tp_equiv.json) (RMSNo
 ```bash
 uv pip install -e ".[dev]"
 
-# Inspect GB10 UMA, P-cores, ConnectX-7 HCAs, MTU, GID index, and copy-paste exports
-vllm-spark-tp doctor --tp 3 --probe-mr
+# Inspect GB10 UMA, P-cores, ConnectX-7 HCAs, MTU, GID index, vLLM hooks, and copy-paste exports
+vllm-spark-tp doctor --tp 3 --probe-mr --check-vllm
+
+# Validate real vLLM VllmConfig + Flex-TP TP=3 pre-verification (none/fp8/modelopt)
+python benchmarks/bench_vllm_serve_flex_tp.py --smoke-config-only --tp 3 --quantization fp8
 
 # Run unit + live CUDA kernel + quantized E2E + mlx5 MR probe tests
 pytest -v
@@ -174,8 +178,9 @@ uv run --no-project --with matplotlib --with numpy python scripts/generate_chart
 
 1. ~~Multi-node 200G ConnectX-7 RoCE benchmarks (`TP=2`, `TP=3` switchless triangle vs. tuned NCCL & `PP=3`).~~ *(Done — see results above.)*
 2. ~~`vllm-spark-tp doctor` CLI + multi-layer quantized (`BF16`, `FP8` block-128, `NVFP4` E2M1 block-16) `Flex-TP` logit-parity tests + hero benchmark chart.~~ *(Done in `v0.2.0`.)*
-3. Multi-rail striping for `N=2` large payloads (`> 1 MiB`).
-4. Live `vllm serve` checkpoint loading smoke tests on multi-node GB10.
+3. ~~Real `vllm 0.30.0` `VllmConfig` pre-verification ordering (`model_arch_config` refresh), `weight_loader_v2` FP8 block-128 / NVFP4 packed & unit-scale padding, `doctor --check-vllm`, and `benchmarks/bench_vllm_serve_flex_tp.py`.~~ *(Done in `v0.3.0`.)*
+4. Multi-rail striping for `N=2` large payloads (`> 1 MiB`).
+5. Live multi-node `vllm serve` checkpoint benchmark JSONs on 3× GB10.
 
 ---
 
