@@ -29,4 +29,9 @@ jobs:
             tests/test_flex_tp_equivalence.py \
             tests/test_flex_tp_quantized_e2e.py \
             tests/test_doctor_cli.py \
+            tests/test_vllm_real_integration.py \
             -k "not dlopen and not probe_uma_mr and not abi_header and not transformer_equivalence and not fp8_block_scale_flex_tp3"
+      - name: Install package & verify CLI entry point
+        run: |
+          uv pip install --no-deps -e .
+          .venv/bin/vllm-spark-tp doctor --tp 3 --check-vllm --json > /dev/null

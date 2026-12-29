@@ -1,6 +1,9 @@
 # vllm-spark-tp
 
 [![CI](https://github.com/erickmsoftware/vllm-spark-tp/actions/workflows/ci.yml/badge.svg)](https://github.com/erickmsoftware/vllm-spark-tp/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/erickmsoftware/vllm-spark-tp)](https://github.com/erickmsoftware/vllm-spark-tp/releases)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 
 Zero-copy **N-node (`TP=2/3/4`) ConnectX-7 UMA RDMA collectives** + **non-power-of-two Flex-TP (`TP=3/5/6/7`)** composable plugins for **vLLM** (with optional **SGLang** adapter) on **NVIDIA DGX Spark / GB10 (`SM121`)** and unified-memory Blackwell clusters.
 
@@ -124,7 +127,7 @@ From [`results/gb10_local_mesh_baseline.json`](results/gb10_local_mesh_baseline.
 | 4 | 163,840 | 72.53 | 75.71 | 74.97 | `true` | `true` |
 | 4 | 1,048,576 | 359.70 | 411.78 | 356.58 | `true` | `true` |
 
-*Observed tuning opportunity:* `64 KiB` (still on the `1-CTA` path) is slower than `160 KiB` (multi-CTA path) — e.g. `N=3: 70.91 µs vs. 59.42 µs` — indicating `kSingleCtaThresholdBytes` should drop below `64 KiB` during the upcoming multi-node RoCE tuning sweep.
+*Observed tuning opportunity:* `64 KiB` (still on the `1-CTA` path) is slower than `160 KiB` (multi-CTA path) — e.g. `N=3: 70.91 µs vs. 59.42 µs` — which motivated lowering the default `VLLM_SPARK_TP_SINGLE_CTA_BYTES` to `16384` (verified in the `16K/32K/64K` live RoCE sweep above).
 
 ### Flex-TP Full Transformer Layer Equivalence (`TP=1` vs `TP=3/6`)
 
