@@ -542,7 +542,7 @@ inline size_t single_cta_threshold_bytes() {
   return threshold;
 }
 
-inline int configured_max_ctas(int default_max = 32) {
+inline int configured_max_ctas(int default_max = 8) {
   static const int max_ctas = [default_max]() -> int {
     const char* raw = std::getenv("VLLM_SPARK_TP_MAX_CTAS");
     if (!raw || !raw[0]) return default_max;
