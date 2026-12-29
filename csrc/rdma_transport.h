@@ -163,10 +163,15 @@ class LocalMeshTransport {
       if (db >= next_seq) {
         idle_start_ns = monotonic_ns();
         const uint64_t slot = (next_seq - 1) & kSlotMask;
+        const uint32_t op = me.ctl_host->gpu_doorbell_op;
         const uint64_t nbytes = me.ctl_host->gpu_doorbell_nbytes;
+        const bool rs_sharded =
+            (op == kOpReduceScatter) && ((nbytes % static_cast<uint64_t>(world_size_)) == 0u);
+        const uint64_t xfer_bytes =
+            rs_sharded ? (nbytes / static_cast<uint64_t>(world_size_)) : nbytes;
         const uint8_t* src = me.send_host + slot * slot_bytes_;
 
-        // Push our payload to every peer's recv slot[self], guarding ring wrap.
+        // Push our payload (or only the peer's shard for ReduceScatter), guarding ring wrap.
         for (int p = 0; p < world_size_; ++p) {
           if (p == self) continue;
           auto& peer = *ranks_[p];
@@ -176,10 +181,11 @@ class LocalMeshTransport {
             if (pdone + static_cast<uint64_t>(kNumSlots) > next_seq) break;
           }
           if (stop_.load(std::memory_order_relaxed)) return;
+          const uint64_t off = rs_sharded ? (static_cast<uint64_t>(p) * xfer_bytes) : 0u;
           uint8_t* dst = peer.recv_host +
                          slot * (static_cast<size_t>(world_size_) * slot_bytes_) +
-                         static_cast<size_t>(self) * slot_bytes_;
-          std::memcpy(dst, src, nbytes);
+                         static_cast<size_t>(self) * slot_bytes_ + off;
+          std::memcpy(dst, src + off, xfer_bytes);
           peer.slot_arrived[slot].fetch_add(1u, std::memory_order_release);
         }
 
@@ -446,10 +452,13 @@ class RdmaMeshTransport {
     uint32_t remote_rkey = 0;
     uint64_t remote_recv_addr = 0;
     int send_inflight = 0;
+    int send_unsignaled = 0;
     bool relaxed_ordering = false;
   };
 
-  void drain_cq(PeerLink& l, uint32_t* slot_arrived, int max_poll = 8) {
+  static constexpr int kSignalInterval = 16;
+
+  bool drain_cq(PeerLink& l, uint32_t* slot_arrived, int max_poll = 8) {
     ibv::SparkIbvWc wcs[8];
     if (max_poll > 8) max_poll = 8;
     int n = ibv::LibIbverbs::poll_cq(l.cq, max_poll, wcs, l.ctx);
@@ -464,7 +473,9 @@ class RdmaMeshTransport {
         continue;
       }
       if (wcs[i].opcode == ibv::kWcRdmaWrite) {
-        if (l.send_inflight > 0) --l.send_inflight;
+        int batch = static_cast<int>(wcs[i].wr_id >> 16);
+        if (batch <= 0) batch = 1;
+        l.send_inflight = (l.send_inflight >= batch) ? (l.send_inflight - batch) : 0;
       } else if (wcs[i].opcode == ibv::kWcRecvRdmaWithImm) {
         uint32_t imm = __builtin_bswap32(wcs[i].imm_data);
         uint32_t s = (imm >> 4) & kSlotMask;
@@ -472,6 +483,7 @@ class RdmaMeshTransport {
         post_empty_recv(l);
       }
     }
+    return n > 0;
   }
 
   void post_empty_recv(PeerLink& l) {
@@ -482,7 +494,8 @@ class RdmaMeshTransport {
     ibv::LibIbverbs::post_recv(l.qp, &rwr, &bad);
   }
 
-  void post_write_imm(PeerLink& l, uint64_t slot, uint64_t nbytes, uint32_t* slot_arrived) {
+  void post_write_imm(PeerLink& l, uint64_t slot, uint32_t op, uint64_t nbytes,
+                      uint32_t* slot_arrived) {
     while (!stop_.load(std::memory_order_relaxed) &&
            !error_.load(std::memory_order_acquire) &&
            l.send_inflight >= 32) {
@@ -490,25 +503,44 @@ class RdmaMeshTransport {
     }
     if (error_.load(std::memory_order_acquire)) return;
 
+    const bool rs_sharded =
+        (op == kOpReduceScatter) && ((nbytes % static_cast<uint64_t>(world_size_)) == 0u);
+    const uint64_t xfer_bytes =
+        rs_sharded ? (nbytes / static_cast<uint64_t>(world_size_)) : nbytes;
+    const uint64_t off = rs_sharded ? (static_cast<uint64_t>(l.peer_rank) * xfer_bytes) : 0u;
+
     ibv::SparkIbvSge sge{};
-    sge.addr = reinterpret_cast<uint64_t>(send_host_ + slot * slot_bytes_);
-    sge.length = static_cast<uint32_t>(nbytes);
+    sge.addr = reinterpret_cast<uint64_t>(send_host_ + slot * slot_bytes_ + off);
+    sge.length = static_cast<uint32_t>(xfer_bytes);
     sge.lkey = l.send_mr->lkey;
 
     ibv::SparkIbvSendWr wr{};
-    wr.wr_id = (slot << 4) | static_cast<uint64_t>(l.peer_rank);
     wr.sg_list = &sge;
     wr.num_sge = 1;
     wr.opcode = ibv::kWrRdmaWriteWithImm;
-    wr.send_flags = ibv::kSendSignaled;
-    if (nbytes <= l.max_inline) wr.send_flags |= ibv::kSendInline;
+    wr.send_flags = 0;
+    if (xfer_bytes <= l.max_inline) wr.send_flags |= ibv::kSendInline;
+    // Selective Send-CQ signaling: batch up to kSignalInterval WRs per CQE.
+    // Encode the batch count in wr_id[31:16] so drain_cq decrements send_inflight exactly.
+    const bool do_signal =
+        ((l.send_unsignaled + 1) >= kSignalInterval) || (l.send_inflight >= 16);
+    if (do_signal) {
+      const int batch_cnt = l.send_unsignaled + 1;
+      wr.send_flags |= ibv::kSendSignaled;
+      wr.wr_id = (static_cast<uint64_t>(batch_cnt) << 16) | (slot << 4) |
+                 static_cast<uint64_t>(l.peer_rank);
+      l.send_unsignaled = 0;
+    } else {
+      wr.wr_id = (slot << 4) | static_cast<uint64_t>(l.peer_rank);
+      ++l.send_unsignaled;
+    }
     // imm_data encodes (slot << 4) | src_rank in network byte order.
     uint32_t imm = static_cast<uint32_t>((slot << 4) | (rank_ & 0xf));
     wr.imm_data = __builtin_bswap32(imm);
     wr.rdma.remote_addr =
         l.remote_recv_addr +
         slot * (static_cast<uint64_t>(world_size_) * slot_bytes_) +
-        static_cast<uint64_t>(rank_) * slot_bytes_;
+        static_cast<uint64_t>(rank_) * slot_bytes_ + off;
     wr.rdma.rkey = l.remote_rkey;
 
     ibv::SparkIbvSendWr* bad = nullptr;
@@ -530,16 +562,7 @@ class RdmaMeshTransport {
 
     while (!stop_.load(std::memory_order_relaxed)) {
       bool active = false;
-      for (auto& l : links_) {
-        int before = l.send_inflight;
-        uint32_t sum_before = 0;
-        for (int s = 0; s < kNumSlots; ++s) sum_before += slot_arrived[s];
-        drain_cq(l, slot_arrived);
-        uint32_t sum_after = 0;
-        for (int s = 0; s < kNumSlots; ++s) sum_after += slot_arrived[s];
-        if (l.send_inflight != before || sum_after != sum_before) active = true;
-      }
-
+      // Poll the GPU doorbell first so peer writes fire immediately with minimal latency.
       uint64_t db = __atomic_load_n(&ctl_host_->gpu_doorbell_seq, __ATOMIC_ACQUIRE);
       if (db >= next_seq) {
         active = true;
@@ -550,10 +573,11 @@ class RdmaMeshTransport {
           continue;
         }
         const uint64_t slot = (next_seq - 1) & kSlotMask;
+        const uint32_t op = ctl_host_->gpu_doorbell_op;
         const uint64_t nbytes = ctl_host_->gpu_doorbell_nbytes;
         // Post all 1-hop writes back-to-back across distinct HCAs/ports.
         for (auto& l : links_) {
-          post_write_imm(l, slot, nbytes, slot_arrived);
+          post_write_imm(l, slot, op, nbytes, slot_arrived);
         }
         // Wait for all N-1 peer writes into this slot (or error/stop).
         while (!stop_.load(std::memory_order_relaxed) &&
@@ -567,6 +591,10 @@ class RdmaMeshTransport {
         if (slot_arrived[slot] >= need) slot_arrived[slot] -= need;
         __atomic_store_n(&ctl_host_->proxy_done_seq, next_seq, __ATOMIC_RELEASE);
         ++next_seq;
+      }
+
+      for (auto& l : links_) {
+        if (drain_cq(l, slot_arrived)) active = true;
       }
 
       if (active) {
