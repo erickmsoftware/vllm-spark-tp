@@ -457,6 +457,9 @@ class RdmaMeshTransport {
   };
 
   static constexpr int kSignalInterval = 16;
+  static constexpr int kSendQueueDepth = 32;
+  // Force a CQE before the stall cap. Signaling at >= 16 made every later WR signaled.
+  static constexpr int kSignalNearFull = kSendQueueDepth - 4;
 
   bool drain_cq(PeerLink& l, uint32_t* slot_arrived, int max_poll = 8) {
     ibv::SparkIbvWc wcs[8];
@@ -498,7 +501,7 @@ class RdmaMeshTransport {
                       uint32_t* slot_arrived) {
     while (!stop_.load(std::memory_order_relaxed) &&
            !error_.load(std::memory_order_acquire) &&
-           l.send_inflight >= 32) {
+           l.send_inflight >= kSendQueueDepth) {
       drain_cq(l, slot_arrived);
     }
     if (error_.load(std::memory_order_acquire)) return;
@@ -520,13 +523,14 @@ class RdmaMeshTransport {
     wr.opcode = ibv::kWrRdmaWriteWithImm;
     wr.send_flags = 0;
     if (xfer_bytes <= l.max_inline) wr.send_flags |= ibv::kSendInline;
-    // Selective Send-CQ signaling: batch up to kSignalInterval WRs per CQE.
-    // Encode the batch count in wr_id[31:16] so drain_cq decrements send_inflight exactly.
+    // One CQE per kSignalInterval WRs. Also signal near the send-queue cap so
+    // drain_cq can move inflight before post_write_imm stalls.
     const bool do_signal =
-        ((l.send_unsignaled + 1) >= kSignalInterval) || (l.send_inflight >= 16);
+        ((l.send_unsignaled + 1) >= kSignalInterval) || (l.send_inflight >= kSignalNearFull);
     if (do_signal) {
       const int batch_cnt = l.send_unsignaled + 1;
       wr.send_flags |= ibv::kSendSignaled;
+      // wr_id[31:16] is the batch count drain_cq subtracts from send_inflight.
       wr.wr_id = (static_cast<uint64_t>(batch_cnt) << 16) | (slot << 4) |
                  static_cast<uint64_t>(l.peer_rank);
       l.send_unsignaled = 0;
