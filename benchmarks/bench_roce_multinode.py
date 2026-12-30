@@ -143,6 +143,23 @@ def _run_collective_mode(
     rs_rows: list[dict[str, Any]] = []
     ag_rows: list[dict[str, Any]] = []
     try:
+        # Warm up NCCL lazy channel/QP init and uma_rdma before timing row 0.
+        w_numel = 2048  # 4096 B BF16
+        w_in = torch.zeros(w_numel, device="cuda", dtype=torch.bfloat16)
+        w_out = torch.empty_like(w_in)
+        w_ag_out = torch.empty((world_size, w_numel), device="cuda", dtype=torch.bfloat16)
+        w_rs_in = torch.zeros(w_numel * world_size, device="cuda", dtype=torch.bfloat16)
+        w_rs_out = torch.empty_like(w_in)
+        with torch.cuda.stream(stream):
+            for _ in range(10):
+                dist.all_reduce(w_in, op=dist.ReduceOp.SUM)
+                dist.all_gather_into_tensor(w_ag_out, w_in)
+                dist.reduce_scatter_tensor(w_rs_out, w_rs_in, op=dist.ReduceOp.SUM)
+                mesh.all_reduce_into(w_in, w_out)
+        torch.cuda.synchronize()
+        dist.barrier(group=cpu_group)
+        del w_in, w_out, w_ag_out, w_rs_in, w_rs_out
+
         for nbytes in sizes:
             numel = nbytes // 2  # BF16
             gen = torch.Generator(device="cuda").manual_seed(1234 + rank * 101 + nbytes)

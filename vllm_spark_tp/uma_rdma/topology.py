@@ -348,11 +348,18 @@ def build_recommended_env(
 
     active = [h for h in hca_infos if h.get("active")]
     chosen = active if active else list(hca_infos)
+    if tp_size == 2:
+        max_bytes = "4194304"
+    elif tp_size == 3:
+        max_bytes = "2097152"
+    else:
+        max_bytes = "1048576"
+
     env: dict[str, str] = {
         "VLLM_SPARK_TP_RDMA": "1",
         "VLLM_SPARK_TP_FLEX": "1",
         "VLLM_SPARK_TP_SINGLE_CTA_BYTES": "16384",
-        "VLLM_SPARK_TP_RDMA_MAX_BYTES": "2097152" if tp_size == 2 else "1048576",
+        "VLLM_SPARK_TP_RDMA_MAX_BYTES": max_bytes,
     }
     if chosen:
         env["NCCL_IB_HCA"] = ",".join(str(h["name"]) for h in chosen)

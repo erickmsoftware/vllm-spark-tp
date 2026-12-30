@@ -127,7 +127,7 @@ def test_plugin_on_off_env_isolates_rdma_and_keeps_tuned_nccl() -> None:
         assert env["NCCL_IB_GID_INDEX"] == "3"
         assert env["NCCL_IB_SUBNET_AWARE_ROUTING"] == "1"
         assert env["NCCL_SWITCHLESS_BIDIRECTIONAL"] == "1"
-        assert env["VLLM_SPARK_TP_RDMA_MAX_BYTES"] == "1048576"
+        assert env["VLLM_SPARK_TP_RDMA_MAX_BYTES"] == "2097152"
 
 
 def test_baseline_can_disable_flex_when_requested() -> None:

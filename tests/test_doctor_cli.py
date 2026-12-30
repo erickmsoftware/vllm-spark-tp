@@ -95,7 +95,7 @@ def test_doctor_cli_tp3_json_and_text(tmp_path: Path, capsys) -> None:
     assert data["tp_size"] == 3
     assert data["top_cpu_cores"][:2] == [19, 18]
     env = data["recommended_env"]
-    assert env["VLLM_SPARK_TP_RDMA_MAX_BYTES"] == "1048576"
+    assert env["VLLM_SPARK_TP_RDMA_MAX_BYTES"] == "2097152"
     assert env["VLLM_SPARK_TP_SINGLE_CTA_BYTES"] == "16384"
     assert env["NCCL_IB_HCA"] == "rocep1s0f0,rocep1s0f1"
     assert env["NCCL_IB_GID_INDEX"] == "3"
@@ -129,7 +129,7 @@ def test_doctor_cli_tp2_omits_switchless_flags(tmp_path: Path, capsys) -> None:
     assert rc == 0
     data = json.loads(capsys.readouterr().out)
     env = data["recommended_env"]
-    assert env["VLLM_SPARK_TP_RDMA_MAX_BYTES"] == "2097152"
+    assert env["VLLM_SPARK_TP_RDMA_MAX_BYTES"] == "4194304"
     assert "NCCL_SWITCHLESS_BIDIRECTIONAL" not in env
     assert "NCCL_IB_SUBNET_AWARE_ROUTING" not in env
 
@@ -164,6 +164,6 @@ def test_doctor_warns_on_low_mtu_and_down_ports(tmp_path: Path) -> None:
 
 def test_build_recommended_env_no_hcas() -> None:
     env = build_recommended_env(tp_size=2, hca_infos=[])
-    assert env["VLLM_SPARK_TP_RDMA_MAX_BYTES"] == "2097152"
+    assert env["VLLM_SPARK_TP_RDMA_MAX_BYTES"] == "4194304"
     assert "NCCL_IB_HCA" not in env
     assert env["NCCL_IB_GID_INDEX"] == "3"

@@ -36,11 +36,16 @@ _SUPPORTED_AG_DTYPES = (
 def default_max_bytes_for_world_size(world_size: int) -> int:
     """Return empirically tuned RoCEv2 crossover cap by world size.
 
-    Measured on 200G ConnectX-7 GB10 clusters:
-      - TP=2 point-to-point beats NCCL through ~1-2 MiB (2 MiB cap).
-      - TP=3 switchless triangle beats tuned NCCL through ~1 MiB (1 MiB cap).
+    Measured on 200G ConnectX-7 GB10 clusters (v0.4.0 vec128 + shard-only RS):
+      - TP=2 point-to-point beats NCCL through >=4 MiB (4 MiB cap).
+      - TP=3 switchless triangle beats tuned NCCL through 2 MiB (2 MiB cap).
+      - TP>=4 defaults conservatively to 1 MiB.
     """
-    return 2 * 1024 * 1024 if world_size == 2 else 1 * 1024 * 1024
+    if world_size == 2:
+        return 4 * 1024 * 1024
+    if world_size == 3:
+        return 2 * 1024 * 1024
+    return 1 * 1024 * 1024
 
 
 def _max_bytes_from_env(world_size: int = 3) -> int:
