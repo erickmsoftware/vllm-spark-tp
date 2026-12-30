@@ -154,6 +154,9 @@ vllm-spark-tp doctor --tp 3 --probe-mr --check-vllm
 # Validate real vLLM VllmConfig + Flex-TP TP=3 pre-verification (none/fp8/modelopt)
 python benchmarks/bench_vllm_serve_flex_tp.py --smoke-config-only --tp 3 --quantization fp8
 
+# Dry-run the multi-node serving benchmark (no GPUs; CI-safe)
+python benchmarks/bench_vllm_serve_e2e.py --dry-run --tp 3 --nodes node0,node1,node2
+
 # Run unit + live CUDA kernel + quantized E2E + mlx5 MR probe tests
 pytest -v
 
@@ -177,13 +180,149 @@ uv run --no-project --with matplotlib --with numpy python scripts/generate_chart
 
 ---
 
+## End-to-end serving benchmark (plugin vs NCCL)
+
+This measures whether `vllm-spark-tp` speeds up live full-model `vllm serve` on the GX10 cluster compared with stock vLLM using NCCL.
+
+The driver [`benchmarks/bench_vllm_serve_e2e.py`](benchmarks/bench_vllm_serve_e2e.py) launches the same model twice: plugin RDMA on, then plugin RDMA off, with identical TP, prompt/output lengths, and concurrency. It uses vLLM's own multi-node `mp` launcher (`--nnodes` / `--node-rank` / `--headless`) and `vllm bench serve`. Each run writes a JSON receipt plus a comparison summary under `results/`. Commit measured receipts after you run it on the hardware.
+
+Default workload: `RedHatAI/Llama-3.3-70B-Instruct-FP8-dynamic`, `TP=3`, input 512 / output 128, concurrency `1,2,4,8,16`. Low-batch decode (`1/2/4`) is included because that is where small AllReduce messages dominate. Flex-TP stays enabled on the NCCL baseline so `TP=3` can still load models whose head counts are not divisible by 3; only `VLLM_SPARK_TP_RDMA` flips. Pass `--disable-flex-on-baseline` if you want a fully stock plugin-off run on a model that already divides evenly.
+
+### What you need
+
+- The same vLLM + `vllm-spark-tp` install on every serving node (`TP` equals the node count: each GB10 node has one GPU).
+- The model weights available at the same path (or Hugging Face id) on every node.
+- Passwordless SSH from the head node to the workers, **or** a spare terminal on each worker (`--launch-mode manual`).
+- The ConnectX-7 netdev name (`--iface`, often `enp1s0f0np0`) and HCA list (`--hca`, often `rocep1s0f0,rocep1s0f1`). For switchless 3-node triangles, also pass `--hca-map` if auto-discovery needs an explicit per-rank map. Confirm with `vllm-spark-tp doctor --tp 3`.
+
+Use `--tp 2`, `--tp 3`, or `--tp 4` to match your available serving nodes.
+
+### Step-by-step (non-expert)
+
+Do these on **every** serving node unless a step says otherwise.
+
+1. Install matching software:
+
+```bash
+# On node0, node1, node2 (and node3 if you will run TP=4)
+uv pip install -e ".[dev]"
+# vLLM must already be installed in the same environment, e.g. the NGC/vLLM build you serve with
+python -c "import vllm, vllm_spark_tp; print(vllm.__version__, vllm_spark_tp.__version__)"
+```
+
+2. On the **head node only** (`node0`, rank 0), confirm hardware and copy the recommended exports:
+
+```bash
+vllm-spark-tp doctor --tp 3 --probe-mr --check-vllm
+```
+
+3. On the **head node only**, dry-run so you can read the exact `vllm serve` / `vllm bench serve` commands before touching the GPUs:
+
+```bash
+python benchmarks/bench_vllm_serve_e2e.py \
+  --dry-run \
+  --tp 3 \
+  --nodes node0,node1,node2 \
+  --master-addr node0 \
+  --iface enp1s0f0np0 \
+  --hca rocep1s0f0,rocep1s0f1 \
+  --model RedHatAI/Llama-3.3-70B-Instruct-FP8-dynamic \
+  --quantization fp8
+```
+
+Replace the hostnames, interface, and HCA names with yours. You can also copy [`benchmarks/serve_e2e.example.json`](benchmarks/serve_e2e.example.json), edit it, and pass `--config benchmarks/serve_e2e.example.json`.
+
+4. Make sure the head can SSH to each worker without a password prompt:
+
+```bash
+ssh node1 hostname
+ssh node2 hostname
+```
+
+If SSH is not set up, skip to the manual path below.
+
+5. On the **head node only**, start the live comparison. Leave this terminal open until it finishes. The script starts workers over SSH (in isolated `setsid` process groups so pass 2 starts with clean GPU memory), starts the head API server, waits for `/health` (`2xx`), runs `vllm bench serve` at each concurrency, shuts the cluster down, then repeats with the plugin RDMA path disabled:
+
+```bash
+python benchmarks/bench_vllm_serve_e2e.py \
+  --config benchmarks/serve_e2e.example.json \
+  --launch-mode ssh \
+  --out-dir results
+```
+
+Equivalent flags without a config file:
+
+```bash
+python benchmarks/bench_vllm_serve_e2e.py \
+  --tp 3 \
+  --nodes node0,node1,node2 \
+  --master-addr node0 \
+  --iface enp1s0f0np0 \
+  --hca rocep1s0f0,rocep1s0f1 \
+  --model RedHatAI/Llama-3.3-70B-Instruct-FP8-dynamic \
+  --quantization fp8 \
+  --input-len 512 \
+  --output-len 128 \
+  --concurrency 1,2,4,8,16 \
+  --launch-mode ssh \
+  --out-dir results
+```
+
+6. When it finishes, keep the two JSON files it prints (hostnames/node labels are sanitized to `rank-0..N` by default; pass `--keep-hostnames` only for private local runs):
+
+- `results/serve_e2e_tp3_<timestamp>.json` — environment (vLLM version, plugin version/commit, model, TP, NCCL env) plus per-concurrency metrics
+- `results/serve_e2e_tp3_<timestamp>_summary.json` — plugin vs NCCL speedup per metric per concurrency
+
+Commit measured receipts under `results/` once verified.
+
+### Manual launch (no SSH)
+
+On the head node:
+
+```bash
+python benchmarks/bench_vllm_serve_e2e.py \
+  --tp 3 --nodes node0,node1,node2 --master-addr node0 \
+  --iface enp1s0f0np0 --hca rocep1s0f0,rocep1s0f1 \
+  --launch-mode manual --out-dir results
+```
+
+The driver prints the worker commands. On **node1** and **node2**, start the matching `--role worker` command first so the head health check can succeed. Rank 1 example with the plugin on:
+
+```bash
+# node1
+python benchmarks/bench_vllm_serve_e2e.py --role worker --node-rank 1 --plugin-on \
+  --tp 3 --nodes node0,node1,node2 --master-addr node0 \
+  --iface enp1s0f0np0 --hca rocep1s0f0,rocep1s0f1
+```
+
+Leave `--plugin-on` off for the NCCL baseline worker. After the first pass finishes, stop the worker processes and start them again for the second pass. Rank 2 uses `--node-rank 2` on `node2`.
+
+### Useful flags
+
+| Flag | Purpose |
+|---|---|
+| `--tp 2\|3\|4` | Tensor-parallel world size; must match `--nodes` length |
+| `--nodes` | Rank 0 first (the API head), then workers |
+| `--model` / `--quantization` | Checkpoint and vLLM quantization (`fp8`, `modelopt` for NVFP4, `none`) |
+| `--input-len` / `--output-len` | `vllm bench serve` random dataset lengths |
+| `--concurrency` | Sweep list; include `1,2,4` for low-batch decode |
+| `--plugin both\|on\|off` | Run both configs (default) or only one side |
+| `--hca-map` | Explicit `VLLM_SPARK_TP_HCA_MAP` for switchless triangles |
+| `--keep-hostnames` | Write raw hostnames/nodes into receipts (default sanitizes to `rank-0..N`) |
+| `--compare-only --plugin-results DIR --nccl-results DIR` | Rebuild the summary from saved `vllm bench serve` JSON |
+| `--dry-run` | Plan only; safe on a CPU CI runner |
+
+Metrics recorded from `vllm bench serve`: TTFT, TPOT / ITL, decode tokens/s per user (`1000 / mean TPOT`), output token throughput, and prefill throughput (`total_input_tokens / duration`). Latency speedup is `NCCL / plugin`; throughput speedup is `plugin / NCCL`. Values above `1` mean the plugin is better on that metric.
+
+---
+
 ## Roadmap
 
 1. ~~Multi-node 200G ConnectX-7 RoCE benchmarks (`TP=2`, `TP=3` switchless triangle vs. tuned NCCL & `PP=3`).~~ *(Done — see results above.)*
 2. ~~`vllm-spark-tp doctor` CLI + multi-layer quantized (`BF16`, `FP8` block-128, `NVFP4` E2M1 block-16) `Flex-TP` logit-parity tests + hero benchmark chart.~~ *(Done in `v0.2.0`.)*
 3. ~~Real `vllm 0.30.0` `VllmConfig` pre-verification ordering (`model_arch_config` refresh), `weight_loader_v2` FP8 block-128 / NVFP4 packed & unit-scale padding, `doctor --check-vllm`, and `benchmarks/bench_vllm_serve_flex_tp.py`.~~ *(Done in `v0.3.0`.)*
 4. Multi-rail striping for `N=2` large payloads (`> 1 MiB`).
-5. Live multi-node `vllm serve` checkpoint benchmark JSONs on 3× GB10.
+5. Live multi-node `vllm serve` checkpoint benchmark JSONs on 3× GB10. Driver: [`benchmarks/bench_vllm_serve_e2e.py`](benchmarks/bench_vllm_serve_e2e.py) (run on the cluster; commit measured receipts under `results/` when you have them).
 
 ---
 
