@@ -1,0 +1,87 @@
+{
+  "timestamp_utc": "2026-12-30T09:03:36.745685+00:00",
+  "mode": "multinode_roce_tp3_flex_layer",
+  "world_size": 3,
+  "single_cta_threshold_bytes": 16384,
+  "gid_index": 3,
+  "cpu_core_rank0": 19,
+  "peer_hcas_rank0": [
+    "rocep1s0f0",
+    "rocep1s0f1"
+  ],
+  "torch_version": "2.16.0.dev20261116+cu135",
+  "cuda_version": "13.5",
+  "telemetry": {
+    "nvidia_smi": "NVIDIA GB10, 2548 MHz, 52, 33.96 W"
+  },
+  "cases": [
+    {
+      "model_geometry": "Llama-3-70B (64/8, H=8192, I=28672)",
+      "batch_size": 1,
+      "kv_len": 512,
+      "q_overhead_pct": 12.5,
+      "kv_dup_factor": 1,
+      "mlp_overhead_pct": 0.45,
+      "flex_tp3_uma_med_us": 2609.47,
+      "flex_tp3_uma_p95_us": 2829.57,
+      "flex_tp3_nccl_med_us": 2789.81,
+      "flex_tp3_nccl_p95_us": 3070.91,
+      "pp3_layer_med_us": 7349.97,
+      "uma_speedup_vs_nccl": 1.069,
+      "uma_speedup_vs_pp3": 2.817,
+      "uma_vs_nccl_max_diff": 0.125,
+      "uma_vs_nccl_argmax_match": true
+    },
+    {
+      "model_geometry": "Llama-3-70B (64/8, H=8192, I=28672)",
+      "batch_size": 8,
+      "kv_len": 512,
+      "q_overhead_pct": 12.5,
+      "kv_dup_factor": 1,
+      "mlp_overhead_pct": 0.45,
+      "flex_tp3_uma_med_us": 3036.85,
+      "flex_tp3_uma_p95_us": 3390.78,
+      "flex_tp3_nccl_med_us": 3061.33,
+      "flex_tp3_nccl_p95_us": 3511.04,
+      "pp3_layer_med_us": 8279.25,
+      "uma_speedup_vs_nccl": 1.008,
+      "uma_speedup_vs_pp3": 2.726,
+      "uma_vs_nccl_max_diff": 0.25,
+      "uma_vs_nccl_argmax_match": true
+    },
+    {
+      "model_geometry": "Qwen3-235B-style (64/4, H=4096, I=12288, QK-Norm)",
+      "batch_size": 1,
+      "kv_len": 512,
+      "q_overhead_pct": 12.5,
+      "kv_dup_factor": 2,
+      "mlp_overhead_pct": 0.0,
+      "flex_tp3_uma_med_us": 988.34,
+      "flex_tp3_uma_p95_us": 1162.46,
+      "flex_tp3_nccl_med_us": 1119.04,
+      "flex_tp3_nccl_p95_us": 1259.46,
+      "pp3_layer_med_us": 2276.38,
+      "uma_speedup_vs_nccl": 1.132,
+      "uma_speedup_vs_pp3": 2.303,
+      "uma_vs_nccl_max_diff": 0.0625,
+      "uma_vs_nccl_argmax_match": true
+    },
+    {
+      "model_geometry": "Qwen3-235B-style (64/4, H=4096, I=12288, QK-Norm)",
+      "batch_size": 8,
+      "kv_len": 512,
+      "q_overhead_pct": 12.5,
+      "kv_dup_factor": 2,
+      "mlp_overhead_pct": 0.0,
+      "flex_tp3_uma_med_us": 1075.73,
+      "flex_tp3_uma_p95_us": 1241.34,
+      "flex_tp3_nccl_med_us": 1107.12,
+      "flex_tp3_nccl_p95_us": 1326.69,
+      "pp3_layer_med_us": 2655.33,
+      "uma_speedup_vs_nccl": 1.029,
+      "uma_speedup_vs_pp3": 2.468,
+      "uma_vs_nccl_max_diff": 0.0625,
+      "uma_vs_nccl_argmax_match": true
+    }
+  ]
+}

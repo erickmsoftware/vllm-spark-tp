@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate dark-mode hero benchmark chart strictly from committed JSON receipts."""
+"""Generate dark-mode hero benchmark chart strictly from committed v0.4.0 JSON receipts."""
 
 from __future__ import annotations
 
@@ -30,23 +30,16 @@ def _fmt_bytes(num_bytes: int) -> str:
     return f"{num_bytes // 1024} KiB"
 
 
-def _short_model_label(geometry: str, batch_size: int) -> str:
-    if "Llama-3-70B" in geometry:
-        name = "Llama-3-70B\n(64/8)"
-    else:
-        name = "Qwen3-235B-style\n(64/4, kv_dup=2)"
-    return f"{name}\nB={batch_size}"
-
-
 def main() -> None:
-    tp3 = json.loads((RESULTS / "gb10_roce_tp3_t16k.json").read_text())
-    tp2 = json.loads((RESULTS / "gb10_roce_tp2_bench.json").read_text())
-    flex = json.loads((RESULTS / "gb10_roce_tp3_flex_layer.json").read_text())
+    tp3 = json.loads((RESULTS / "gb10_roce_tp3_v040.json").read_text())
+    tp2 = json.loads((RESULTS / "gb10_roce_tp2_v040.json").read_text())
+    e2e_tp3 = json.loads((RESULTS / "serve_e2e_tp3_qwen3_8b_fp8_summary.json").read_text())
 
-    # Keep 4 KiB .. 1 MiB for clean visual scale; note 4 MiB crossover explicitly.
-    tp3_rows = [r for r in tp3["all_reduce_cuda_graph"] if r["bytes"] <= 1024 * 1024]
+    # Show representative TP=3 points from 4 KiB through 4 MiB crossover.
+    keep_sizes = {4096, 16384, 65536, 262144, 1048576, 2097152, 4194304}
+    tp3_rows = [r for r in tp3["all_reduce_cuda_graph"] if r["bytes"] in keep_sizes]
     tp2_4k = next(r for r in tp2["all_reduce_cuda_graph"] if r["bytes"] == 4096)
-    flex_rows = flex["cases"]
+    e2e_rows = e2e_tp3["comparison"]
 
     plt.rcParams.update(
         {
@@ -61,7 +54,7 @@ def main() -> None:
     fig, (ax1, ax2) = plt.subplots(
         1,
         2,
-        figsize=(16, 6.8),
+        figsize=(16.4, 6.8),
         dpi=200,
         facecolor=BG,
         gridspec_kw={"width_ratios": [1.18, 1.0], "wspace": 0.24},
@@ -71,8 +64,8 @@ def main() -> None:
     fig.text(
         0.045,
         0.935,
-        "vllm-spark-tp  ·  Live 3-Node GB10 (SM121) 200G ConnectX-7 RoCEv2 Benchmarks",
-        fontsize=15.5,
+        "vllm-spark-tp v0.4.0  ·  Live 3-Node GB10 (SM121) 200G ConnectX-7 RoCEv2 & vLLM Serving",
+        fontsize=15.0,
         fontweight="bold",
         color=TEXT,
     )
@@ -80,8 +73,8 @@ def main() -> None:
         0.045,
         0.893,
         "Switchless 200GbE triangle  ·  MTU 9000  ·  RoCEv2 GID 3  ·  "
-        "CUDA Graph replay (BF16, 200 iters)  ·  0-ULP rank-identical SHA-256",
-        fontsize=10.2,
+        "vec128 + shard-only RS + selective CQ  ·  0-ULP rank-identical SHA-256",
+        fontsize=10.0,
         color=MUTED,
     )
 
@@ -100,7 +93,7 @@ def main() -> None:
         color=GREEN,
         edgecolor="#238636",
         linewidth=0.8,
-        label="uma_rdma (0-ULP)",
+        label="uma_rdma (v0.4.0, 0-ULP)",
     )
     ax1.bar(
         x1 + w1 / 2,
@@ -124,15 +117,16 @@ def main() -> None:
         0.0,
         1.03,
         f"TP=2 4 KiB: {tp2_4k['uma_rdma_med_us']:.2f} vs {tp2_4k['nccl_med_us']:.2f} µs "
-        f"({tp2_4k['speedup_vs_nccl']:.2f}×)  ·  NCCL fallback: >1 MiB (TP=3), >2 MiB (TP=2)",
+        f"({tp2_4k['nccl_med_us'] / tp2_4k['uma_rdma_med_us']:.2f}×)  ·  "
+        "NCCL fallback: >2 MiB (TP=3), >4 MiB (TP=2)  ·  raw µs ratios",
         transform=ax1.transAxes,
-        fontsize=8.3,
+        fontsize=8.2,
         color=BLUE,
     )
     ax1.set_xticks(x1)
-    ax1.set_xticklabels(labels1, fontsize=9.8, color=TEXT)
+    ax1.set_xticklabels(labels1, fontsize=9.4, color=TEXT)
     ax1.set_ylabel("Median Latency (µs)", fontsize=10, color=TEXT)
-    ax1.set_ylim(0, max(nccl1) * 1.24)
+    ax1.set_ylim(0, max(max(uma1), max(nccl1)) * 1.25)
     ax1.grid(axis="y", color=GRID, linestyle="--", linewidth=0.7, alpha=0.8)
     ax1.set_axisbelow(True)
     for spine in ("top", "right"):
@@ -140,6 +134,7 @@ def main() -> None:
     for spine in ("left", "bottom"):
         ax1.spines[spine].set_color(GRID)
 
+    y_scale1 = max(max(uma1), max(nccl1))
     for i, r in enumerate(tp3_rows):
         u_val = r["uma_rdma_med_us"]
         n_val = r["nccl_med_us"]
@@ -147,21 +142,21 @@ def main() -> None:
         top_y = max(u_val, n_val)
         ax1.text(
             x1[i] - w1 / 2,
-            u_val + max(nccl1) * 0.014,
-            f"{u_val:.1f}" if u_val >= 100 else f"{u_val:.2f}",
+            u_val + y_scale1 * 0.013,
+            f"{u_val:.0f}" if u_val >= 100 else f"{u_val:.1f}",
             ha="center",
             va="bottom",
-            fontsize=7.3,
+            fontsize=7.0,
             color=GREEN,
             fontweight="bold",
         )
         ax1.text(
             x1[i] + w1 / 2,
-            n_val + max(nccl1) * 0.014,
-            f"{n_val:.1f}" if n_val >= 100 else f"{n_val:.2f}",
+            n_val + y_scale1 * 0.013,
+            f"{n_val:.0f}" if n_val >= 100 else f"{n_val:.1f}",
             ha="center",
             va="bottom",
-            fontsize=7.3,
+            fontsize=7.0,
             color=MUTED,
         )
         if sp >= 1.0:
@@ -170,21 +165,21 @@ def main() -> None:
             badge_bg = "#12261e"
             badge_edge = "#2ea043"
         else:
-            badge_text = f"{sp:.2f}× (NCCL)"
+            badge_text = f"{sp:.2f}×\n(NCCL)"
             badge_color = AMBER
             badge_bg = "#2b2111"
             badge_edge = "#9e6a03"
         ax1.text(
             x1[i],
-            top_y + max(nccl1) * 0.092,
+            top_y + y_scale1 * 0.082,
             badge_text,
             ha="center",
             va="bottom",
-            fontsize=8.2,
+            fontsize=7.6,
             fontweight="bold",
             color=badge_color,
             bbox=dict(
-                boxstyle="round,pad=0.22", facecolor=badge_bg, edgecolor=badge_edge, linewidth=0.8
+                boxstyle="round,pad=0.20", facecolor=badge_bg, edgecolor=badge_edge, linewidth=0.8
             ),
         )
 
@@ -193,60 +188,58 @@ def main() -> None:
         frameon=True,
         facecolor=PANEL_BG,
         edgecolor=GRID,
-        fontsize=8.8,
+        fontsize=8.6,
         labelcolor=TEXT,
     )
     leg1.get_frame().set_alpha(0.95)
 
-    # ---- Panel 2: Flex-TP TP=3 vs PP=3 Decode Layer ----
+    # ---- Panel 2: Live vllm serve E2E (Qwen3-8B-FP8, TP=3 Flex-TP) ----
     ax2.set_facecolor(PANEL_BG)
-    labels2 = [_short_model_label(r["model_geometry"], r["batch_size"]) for r in flex_rows]
-    uma2 = [r["flex_tp3_uma_med_us"] / 1000.0 for r in flex_rows]
-    pp2 = [r["pp3_layer_med_us"] / 1000.0 for r in flex_rows]
+    labels2 = [f"c={r['concurrency']}" for r in e2e_rows]
+    plug2 = [r["decode_tok_per_s_per_user"]["plugin"] for r in e2e_rows]
+    nccl2 = [r["decode_tok_per_s_per_user"]["nccl"] for r in e2e_rows]
     x2 = np.arange(len(labels2))
     w2 = 0.36
 
     ax2.bar(
         x2 - w2 / 2,
-        uma2,
+        plug2,
         w2,
         color=BLUE,
         edgecolor="#1f6feb",
         linewidth=0.8,
-        label="Flex-TP TP=3 (uma_rdma)",
+        label="Flex-TP + uma_rdma",
     )
     ax2.bar(
         x2 + w2 / 2,
-        pp2,
+        nccl2,
         w2,
         color=SLATE,
         edgecolor="#484f58",
         linewidth=0.8,
-        label="Serialized PP=3",
+        label="Flex-TP + tuned NCCL",
     )
 
     ax2.set_title(
-        "Flex-TP TP=3 vs PP=3 Decode Layer (BF16, kv_len=512)",
+        "Live vllm serve TP=3 · Qwen3-8B-FP8 (higher is better)",
         fontsize=12,
         fontweight="bold",
         color=TEXT,
         pad=26,
         loc="left",
     )
-    all_argmax = all(r["uma_vs_nccl_argmax_match"] for r in flex_rows)
     ax2.text(
         0.0,
         1.03,
-        "Virtual head/MLP padding (no fork)  ·  argmax: "
-        f"{'4/4' if all_argmax else 'partial'}  ·  ratios from raw µs",
+        "vLLM 0.35.0rc1 · 512 in / 128 out · CUDA graphs ON · greedy exact match · raw ratios",
         transform=ax2.transAxes,
-        fontsize=8.3,
+        fontsize=8.2,
         color=BLUE,
     )
     ax2.set_xticks(x2)
-    ax2.set_xticklabels(labels2, fontsize=8.4, color=TEXT)
-    ax2.set_ylabel("Median Layer Latency (ms)", fontsize=10, color=TEXT)
-    ax2.set_ylim(0, max(pp2) * 1.24)
+    ax2.set_xticklabels(labels2, fontsize=9.6, color=TEXT)
+    ax2.set_ylabel("Decode Speed (tok/s/user)", fontsize=10, color=TEXT)
+    ax2.set_ylim(0, max(plug2) * 1.28)
     ax2.grid(axis="y", color=GRID, linestyle="--", linewidth=0.7, alpha=0.8)
     ax2.set_axisbelow(True)
     for spine in ("top", "right"):
@@ -254,14 +247,15 @@ def main() -> None:
     for spine in ("left", "bottom"):
         ax2.spines[spine].set_color(GRID)
 
-    for i, r in enumerate(flex_rows):
-        u_ms = r["flex_tp3_uma_med_us"] / 1000.0
-        p_ms = r["pp3_layer_med_us"] / 1000.0
-        sp = r["pp3_layer_med_us"] / r["flex_tp3_uma_med_us"]
+    y_scale2 = max(plug2)
+    for i, r in enumerate(e2e_rows):
+        p_val = r["decode_tok_per_s_per_user"]["plugin"]
+        n_val = r["decode_tok_per_s_per_user"]["nccl"]
+        pct = (p_val / n_val - 1.0) * 100.0
         ax2.text(
             x2[i] - w2 / 2,
-            u_ms + max(pp2) * 0.014,
-            f"{u_ms:.2f}",
+            p_val + y_scale2 * 0.014,
+            f"{p_val:.1f}",
             ha="center",
             va="bottom",
             fontsize=7.6,
@@ -270,8 +264,8 @@ def main() -> None:
         )
         ax2.text(
             x2[i] + w2 / 2,
-            p_ms + max(pp2) * 0.014,
-            f"{p_ms:.2f}",
+            n_val + y_scale2 * 0.014,
+            f"{n_val:.1f}",
             ha="center",
             va="bottom",
             fontsize=7.6,
@@ -279,15 +273,15 @@ def main() -> None:
         )
         ax2.text(
             x2[i],
-            max(u_ms, p_ms) + max(pp2) * 0.092,
-            f"{sp:.2f}×",
+            max(p_val, n_val) + y_scale2 * 0.085,
+            f"+{pct:.1f}%",
             ha="center",
             va="bottom",
-            fontsize=8.4,
+            fontsize=8.2,
             fontweight="bold",
             color=BLUE,
             bbox=dict(
-                boxstyle="round,pad=0.22", facecolor="#122136", edgecolor="#1f6feb", linewidth=0.8
+                boxstyle="round,pad=0.20", facecolor="#122136", edgecolor="#1f6feb", linewidth=0.8
             ),
         )
 
@@ -296,7 +290,7 @@ def main() -> None:
         frameon=True,
         facecolor=PANEL_BG,
         edgecolor=GRID,
-        fontsize=8.8,
+        fontsize=8.6,
         labelcolor=TEXT,
     )
     leg2.get_frame().set_alpha(0.95)
@@ -305,14 +299,14 @@ def main() -> None:
     fig.text(
         0.045,
         0.03,
-        "Sources: results/gb10_roce_tp3_t16k.json · gb10_roce_tp2_bench.json · "
-        "gb10_roce_tp3_flex_layer.json   |   "
+        "Sources: results/gb10_roce_tp3_v040.json · gb10_roce_tp2_v040.json · "
+        "serve_e2e_tp3_qwen3_8b_fp8_summary.json   |   "
         "github.com/erickmsoftware/vllm-spark-tp   (Apache-2.0)",
-        fontsize=8.3,
+        fontsize=8.2,
         color=MUTED,
     )
 
-    fig.subplots_adjust(left=0.068, right=0.975, top=0.77, bottom=0.165, wspace=0.23)
+    fig.subplots_adjust(left=0.068, right=0.975, top=0.77, bottom=0.165, wspace=0.22)
     fig.savefig(OUT, facecolor=BG, dpi=200)
     print(f"Wrote {OUT} ({OUT.stat().st_size} bytes)")
 

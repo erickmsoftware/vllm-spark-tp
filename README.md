@@ -17,10 +17,10 @@ No custom vLLM fork required: both modules register through `vllm.general_plugin
 
 | Problem | Stock vLLM / Existing PRs | `vllm-spark-tp` |
 |---|---|---|
-| Multi-node GB10 UMA small-message AllReduce | Falls back to `PyNccl` (57.82 µs at 4 KiB on this rig); [`vllm#72813`](https://github.com/vllm-project/vllm/pull/72813) targets `world_size == 2` only inside vLLM core | Drop-in `vllm.general_plugins` package for **`N = 2, 3, 4`** — including **1-hop simultaneous dual-port full-mesh for switchless 3-node ConnectX-7 triangles** |
+| Multi-node GB10 UMA small-message AllReduce | Falls back to tuned NCCL (52.50 µs at 4 KiB on TP=2, 80.03 µs Ring on TP=3 on this rig); [`vllm#72813`](https://github.com/vllm-project/vllm/pull/72813) targets `world_size == 2` only inside vLLM core | Drop-in `vllm.general_plugins` package for **`N = 2, 3, 4`** — including **1-hop simultaneous dual-port full-mesh for switchless 3-node ConnectX-7 triangles** |
 | Batch-invariant collectives (`VLLM_BATCH_INVARIANT=1`) | FlashInfer and AITER disable themselves (no fixed reduction order) | **Fixed rank-order (`r = 0..N-1`) FP32 accumulation** — `0-ULP` bit-identical across all ranks and replays |
 | Build-time `rdma-core` dependency | Requires `libibverbs-dev` headers on build host | Clean-room LP64 `rdma-core` ABI shim loaded via **`dlopen("libibverbs.so.1")`** (verified byte-for-byte with `static_assert` against system `<infiniband/verbs.h>`) |
-| `TP=3 / 5 / 6 / 7` on 32/64-head models | Crashes on `num_heads % tp == 0`; [`vllm#47759`](https://github.com/vllm-project/vllm/pull/47759) is 63 files / +7,100 lines for Qwen3.5 only | Virtual config padding + zero-padded weight loaders (**`kv_dup=2`** cuts Qwen3 `64/4` @ `TP=3` Q overhead from `+50.0%` to **`+12.5%`**) |
+| `TP=3 / 5 / 6 / 7` on 32/64-head models | Crashes on `num_heads % tp == 0` **and** `vocab_size % tp == 0` (`151936 % 3 != 0` on Qwen2/Qwen3); [`vllm#47759`](https://github.com/vllm-project/vllm/pull/47759) is 63 files / +7,100 lines for Qwen3.5 only | Virtual config padding, zero-padded weight loaders (**`kv_dup=2`** cuts Qwen3 `64/4` @ `TP=3` Q overhead from `+50.0%` to **`+12.5%`**), `lcm(pad, tp)` `VocabParallelEmbedding` / `ParallelLMHead` padding, and spawned-worker `VllmConfig` geometry recovery |
 
 ---
 
@@ -49,57 +49,96 @@ vllm.general_plugins ("spark_tp" -> vllm_spark_tp.plugin:register)
 
 ---
 
-## Live Multi-Node 200G ConnectX-7 RoCEv2 Results (`NVIDIA GB10`, `SM121`, CUDA `13.5`)
+## Live Full-Model `vllm serve` E2E Benchmarks (`v0.4.0`, `Qwen/Qwen3-8B-FP8`)
 
-Measured across 3 physical ASUS Ascent GX10 (`GB10` / `SM121`) nodes wired in a **switchless 200GbE ConnectX-7 triangle** (`MTU 9000`, RoCEv2 IPv4 GID index `3`, pinned Cortex-X925 core `19`, `PyTorch 2.16.0.dev20261116+cu135`, `warmup=30`, `iters=200`, CUDA Graph replay).
+Measured on **vanilla upstream `vLLM 0.35.0rc1.dev499+gf07ca0633`** (zero vLLM fork) across 2 and 3 physical GB10 (`SM121`) nodes over 200GbE ConnectX-7 RoCEv2 (`MTU 9000`, GID index `3`, CUDA graphs ON, `512` input / `128` output tokens, `num_prompts=32`, `warmup_prompts=4`, `failed=0` across all cells). Only `VLLM_SPARK_TP_RDMA` flips between arms.
 
-### 1. `TP=2` Point-to-Point RoCEv2 (`all_reduce`, `BF16`)
+### 1. `TP=3` Switchless Triangle (`Flex-TP` + `uma_rdma` vs `Flex-TP` + Tuned NCCL)
 
-From [`results/gb10_roce_tp2_bench.json`](results/gb10_roce_tp2_bench.json) (two nodes of the triangle, `rocep1s0f0` ↔ `rocep1s0f1`, `single_cta_threshold_bytes=16384`):
+From [`results/serve_e2e_tp3_qwen3_8b_fp8_summary.json`](results/serve_e2e_tp3_qwen3_8b_fp8_summary.json) (stock vLLM cannot launch `Qwen3-8B-FP8` at `TP=3` due to `32 % 3`, `8 % 3`, and `151936 % 3`; both arms use `Flex-TP` so the speedup isolates `uma_rdma`). Greedy sanity prompt (`temperature=0`, `max_tokens=64`, `seed=0`): **exact character-for-character match**.
 
-| Bytes | `uma_rdma` med (p95) µs | `PyNccl` med (p95) µs | Speedup vs NCCL | FP32 Ref | Rank `0-ULP` | `AG` / `RS` |
-|---:|---:|---:|---:|:---:|:---:|:---:|
-| 4,096 | **13.44** (17.63) | 57.82 (59.14) | **4.30×** | `true` | `true` | `true` / `true` |
-| 20,480 | **23.73** (29.70) | 57.82 (60.54) | **2.44×** | `true` | `true` | `true` / `true` |
-| 65,536 | **48.34** (58.24) | 58.43 (68.83) | **1.21×** | `true` | `true` | `true` / `true` |
-| 163,840 | **72.80** (79.10) | 78.98 (89.57) | **1.09×** | `true` | `true` | `true` / `true` |
-| 1,048,576 | **240.82** (271.26) | 449.09 (498.08) | **1.86×** | `true` | `true` | `true` / `true` |
-| 4,194,304 | 823.30 (936.13) | **438.51** (456.58) | 0.53× | `true` | `true` | `true` / `true` |
+| Conc | TTFT mean (ms) plugin / NCCL | TPOT mean (ms) plugin / NCCL | ITL p99 (ms) plugin / NCCL | Decode tok/s/user | Output tok/s | Decode speedup |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 66.86 / 66.52 | **15.85** / 16.93 | **19.43** / 20.63 | **63.07** / 59.08 | **61.52** / 57.75 | **1.068×** (`+6.8%`) |
+| 2 | **60.34** / 60.89 | **16.39** / 17.45 | **20.62** / 21.63 | **61.03** / 57.30 | **119.48** / 112.34 | **1.065×** (`+6.5%`) |
+| 4 | 74.79 / 68.79 | **17.11** / 17.99 | **21.23** / 22.47 | **58.45** / 55.58 | **227.65** / 217.30 | **1.052×** (`+5.2%`) |
+| 8 | **96.98** / 99.40 | **18.44** / 19.29 | **22.65** / 23.70 | **54.22** / 51.85 | **419.50** / 401.36 | **1.046×** (`+4.6%`) |
+| 16 | 154.30 / 150.80 | **21.06** / 21.71 | **25.09** / 26.23 | **47.48** / 46.06 | **723.12** / 702.04 | **1.031×** (`+3.1%`) |
 
-### 2. `TP=3` Switchless Triangle RoCEv2 (`all_reduce`, `BF16` — 1-Hop Dual-Port Full-Mesh)
+### 2. `TP=2` Point-to-Point (Pure Stock vLLM vs `uma_rdma`)
 
-From [`results/gb10_roce_tp3_t16k.json`](results/gb10_roce_tp3_t16k.json) (winning `single_cta_threshold_bytes=16384` from our `16K/32K/64K` sweep in [`t32k`](results/gb10_roce_tp3_t32k.json) / [`t64k`](results/gb10_roce_tp3_t64k.json)), compared against tuned `NCCL_ALGO=Ring` + `NCCL_IB_SUBNET_AWARE_ROUTING=1` + `NCCL_SWITCHLESS_BIDIRECTIONAL=1` (stock unflagged NCCL timed out on the triangle):
+From [`results/serve_e2e_tp2_qwen3_8b_fp8_summary.json`](results/serve_e2e_tp2_qwen3_8b_fp8_summary.json) (direct link, `VLLM_SPARK_TP_FLEX=0` on baseline and no-op on plugin since `32/8` and `151936` divide by 2). Greedy sanity prompt: **exact character-for-character match**.
 
-| Bytes | `uma_rdma` med (p95) µs | Tuned NCCL med (p95) µs | Speedup vs NCCL | FP32 Ref | Rank `0-ULP` | `AG` / `RS` |
-|---:|---:|---:|---:|:---:|:---:|:---:|
-| 4,096 | **15.30** (15.74) | 70.78 (72.96) | **4.63×** | `true` | `true` | `true` / `true` |
-| 20,480 | **25.92** (29.66) | 64.93 (75.01) | **2.51×** | `true` | `true` | `true` / `true` |
-| 65,536 | **56.51** (72.96) | 78.99 (85.47) | **1.40×** | `true` | `true` | `true` / `true` |
-| 163,840 | **80.93** (83.55) | 138.45 (153.89) | **1.71×** | `true` | `true` | `true` / `true` |
-| 1,048,576 | 306.18 (310.46) | **290.05** (522.75) | 0.95× | `true` | `true` | `true` / `true` |
-| 4,194,304 | 1,148.51 (1,467.52) | **709.31** (753.92) | 0.62× | `true` | `true` | `true` / `true` |
+| Conc | TTFT mean (ms) plugin / NCCL | TPOT mean (ms) plugin / NCCL | ITL p99 (ms) plugin / NCCL | Decode tok/s/user | Output tok/s | Decode speedup |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 70.83 / 66.47 | **23.77** / 24.52 | **28.40** / 29.27 | **42.07** / 40.78 | **41.42** / 40.24 | **1.032×** (`+3.2%`) |
+| 2 | **74.44** / 77.83 | **23.41** / 24.06 | **28.14** / 28.96 | **42.72** / 41.57 | **83.97** / 81.66 | **1.028×** (`+2.8%`) |
+| 4 | **87.00** / 88.50 | **24.21** / 24.73 | **29.09** / 29.62 | **41.31** / 40.43 | **161.85** / 158.45 | **1.022×** (`+2.2%`) |
+| 8 | **105.34** / 110.15 | **25.54** / 25.91 | **30.80** / 31.08 | **39.16** / 38.59 | **305.56** / 300.91 | **1.015×** (`+1.5%`) |
+| 16 | 170.00 / 164.57 | **27.83** / 28.44 | **32.73** / 34.18 | **35.93** / 35.17 | **552.37** / 541.82 | **1.022×** (`+2.2%`) |
 
-*Threshold sweep summary (`TP=3`):* `16 KiB` beat `32 KiB` and `64 KiB` on `20 KiB` (`25.92 µs` vs `33.82` / `34.05 µs`) and matched/beat them on `64 KiB` (`56.51 µs` vs `56.38` / `85.22 µs`). Recommend setting `VLLM_SPARK_TP_RDMA_MAX_BYTES=1048576` (or `2097152` on `TP=2`) so multi-megabyte transfers fall through to NCCL.
+---
+
+## Live Multi-Node 200G ConnectX-7 RoCEv2 Microbenchmarks (`v0.4.0`: `vec128` + Shard-Only `RS` + Selective CQ)
+
+`v0.4.0` adds 128-bit `ld.global.cv.v4.u32` vectorized copies/reductions, shard-only `ReduceScatter` RDMA writes (`N×` lower wire volume), and selective CQ signaling (`kSignalInterval = 16`, doorbell-first polling). Measured across 3 physical GB10 (`SM121`) nodes wired in a **switchless 200GbE ConnectX-7 triangle** (`MTU 9000`, RoCEv2 IPv4 GID index `3`, pinned Cortex-X925 core `19`, `PyTorch 2.16.0.dev20261116+cu135`, CUDA `13.5`, `warmup=30`, `iters=200`, CUDA Graph replay, 10-iter `4 KiB` NCCL pre-warmup before row 0). All rows passed `matches_fp32_ref == true`, `rank_0ulp_identical == true`, `all_gather_ok == true`, and `reduce_scatter_ok == true`.
+
+### 1. `TP=2` Point-to-Point RoCEv2 (`all_reduce`, `BF16` — Crossover > 4 MiB)
+
+From [`results/gb10_roce_tp2_v040.json`](results/gb10_roce_tp2_v040.json) (direct link, `single_cta_threshold_bytes=16384`):
+
+| Bytes | `uma_rdma` med (p95) µs | Tuned NCCL med (p95) µs | Speedup vs NCCL | `RS` (µs/rank) vs NCCL | `AG` (µs/rank) vs NCCL |
+|---:|---:|---:|---:|---:|---:|
+| 4,096 | **9.81** (11.58) | 52.50 (66.78) | **5.35×** | **9.81** / 52.27 (**5.33×**) | **14.54** / 58.08 (**3.99×**) |
+| 16,384 | **13.54** (17.73) | 75.01 (80.90) | **5.54×** | **15.41** / 67.81 (**4.40×**) | **22.78** / 67.81 (**2.98×**) |
+| 20,480 | **15.55** (17.63) | 77.17 (82.85) | **4.96×** | **15.52** / 70.91 (**4.57×**) | **21.70** / 68.85 (**3.17×**) |
+| 32,768 | **17.60** (23.81) | 77.46 (83.07) | **4.40×** | **17.90** / 70.91 (**3.96×**) | **25.86** / 76.66 (**2.96×**) |
+| 65,536 | **23.70** (31.97) | 84.51 (89.44) | **3.57×** | **22.80** / 93.18 (**4.09×**) | **42.06** / 93.41 (**2.22×**) |
+| 163,840 | **33.79** (50.34) | 195.81 (206.02) | **5.79×** | **37.36** / 89.34 (**2.39×**) | **51.39** / 89.31 (**1.74×**) |
+| 262,144 | **46.06** (70.85) | 394.58 (414.91) | **8.57×** | **47.60** / 101.63 (**2.14×**) | **62.83** / 101.66 (**1.62×**) |
+| 524,288 | **70.24** (79.10) | 144.93 (164.86) | **2.06×** | **72.83** / 148.88 (**2.04×**) | **111.84** / 152.80 (**1.37×**) |
+| 1,048,576 | **120.06** (130.27) | 260.51 (295.14) | **2.17×** | **126.32** / 221.57 (**1.75×**) | **190.53** / 327.82 (**1.72×**) |
+| 2,097,152 | **221.55** (254.75) | 531.18 (557.06) | **2.40×** | **232.48** / 343.28 (**1.48×**) | 363.71 / **347.36** (0.96×) |
+| 4,194,304 | **422.85** (428.16) | 459.98 (470.37) | **1.09×** | 447.90 / **438.50** (0.98×) | 709.87 / **452.59** (0.64×) |
+| 8,388,608 | 832.82 (837.70) | **772.32** (793.31) | 0.93× | — | — |
+
+### 2. `TP=3` Switchless Triangle RoCEv2 (`all_reduce`, `BF16` — Crossover > 2 MiB)
+
+From [`results/gb10_roce_tp3_v040.json`](results/gb10_roce_tp3_v040.json) (1-hop dual-port full-mesh, vs tuned `NCCL_ALGO=Ring` + `NCCL_IB_SUBNET_AWARE_ROUTING=1` + `NCCL_SWITCHLESS_BIDIRECTIONAL=1`; stock unflagged NCCL timed out on the triangle):
+
+| Bytes | `uma_rdma` med (p95) µs | Tuned NCCL med (p95) µs | Speedup vs NCCL | `RS` (µs/rank) vs NCCL | `AG` (µs/rank) vs NCCL |
+|---:|---:|---:|---:|---:|---:|
+| 4,096 | **11.07** (11.62) | 80.03 (82.18) | **7.23×** | **11.33** / 68.26 (**6.02×**) | **15.17** / 70.08 (**4.62×**) |
+| 16,384 | **15.49** (17.22) | 84.19 (86.66) | **5.44×** | **17.60** / 74.99 (**4.26×**) | **25.82** / 74.98 (**2.90×**) |
+| 20,480 | **17.44** (19.17) | 91.47 (94.78) | **5.24×** | **18.67** / 85.81 (**4.60×**) | **23.81** / 86.35 (**3.63×**) |
+| 32,768 | **19.81** (37.86) | 95.23 (97.57) | **4.81×** | **21.70** / 97.70 (**4.50×**) | **31.62** / 98.02 (**3.10×**) |
+| 65,536 | **29.63** (30.46) | 109.79 (113.86) | **3.71×** | **30.03** / 141.31 (**4.71×**) | **50.46** / 142.93 (**2.83×**) |
+| 163,840 | **54.08** (54.66) | 179.46 (185.57) | **3.32×** | **56.58** / 167.20 (**2.96×**) | **74.77** / 169.15 (**2.26×**) |
+| 262,144 | **70.91** (72.96) | 318.74 (373.98) | **4.49×** | **75.04** / 236.77 (**3.16×**) | **91.39** / 236.91 (**2.59×**) |
+| 524,288 | **113.89** (115.97) | 180.46 (189.25) | **1.58×** | **122.98** / 382.67 (**3.11×**) | **154.88** / 476.40 (**3.08×**) |
+| 1,048,576 | **203.44** (205.70) | 290.46 (298.91) | **1.43×** | **220.32** / 310.59 (**1.41×**) | **285.89** / 316.37 (**1.11×**) |
+| 2,097,152 | **380.19** (383.58) | 624.90 (720.00) | **1.64×** | — | — |
+| 4,194,304 | 736.16 (843.81) | **702.06** (718.05) | 0.95× | — | — |
+
+*`v0.3.0` → `v0.4.0` A/B improvement (back-to-back on the same cluster):* `vec128` + shard-only `RS` + selective CQ beat `main` on 100% of measured points — `TP=3 1 MiB/rank RS` improved **`2.95×`** (`651.15 → 220.42 µs`), `TP=2 2 MiB/rank RS` improved **`2.67×`** (`619.76 → 232.38 µs`), and `TP=3 4 MiB AR` improved **`1.56×`** (`1,148.85 → 734.43 µs`). `VLLM_SPARK_TP_MAX_CTAS=16` slightly regressed `RS` and `512 KiB AR`, so default `max_ctas` remains `8`. Default `VLLM_SPARK_TP_RDMA_MAX_BYTES` raised to **`4194304` (`4 MiB`) for `TP=2`**, **`2097152` (`2 MiB`) for `TP=3`**, and **`1048576` (`1 MiB`) for `TP>=4`**. (Earlier `v0.1.0–v0.3.0` baseline receipts remain archived in `results/gb10_roce_tp2_bench.json`, `results/gb10_roce_tp3_t16k.json`, and `results/gb10_roce_tp3_flex_layer.json`.)
 
 ### 3. Live 3-Node `Flex-TP TP=3` vs `PP=3` Transformer Decode Layer (`BF16`, `kv_len=512`)
 
-From [`results/gb10_roce_tp3_flex_layer.json`](results/gb10_roce_tp3_flex_layer.json) (`uma_rdma` vs tuned NCCL vs serialized `PP=3` layer hop):
+From [`results/gb10_roce_tp3_flex_layer_v040.json`](results/gb10_roce_tp3_flex_layer_v040.json) (`uma_rdma v0.4.0` vs tuned NCCL vs serialized `PP=3` layer hop):
 
 | Model Geometry | Batch | `Flex-TP TP=3` + `uma_rdma` (µs) | `Flex-TP TP=3` + NCCL (µs) | `PP=3` ref (µs) | Speedup vs NCCL | Speedup vs `PP=3` | `argmax_match` |
 |---|---:|---:|---:|---:|---:|---:|:---:|
-| Llama-3-70B (`64/8`, `H=8192`, `I=28672`) | 1 | 2,534.26 | **2,490.42** | 6,932.05 | 0.98× | **2.74×** | `true` |
-| Llama-3-70B (`64/8`, `H=8192`, `I=28672`) | 8 | **3,294.21** | 3,304.86 | 8,211.60 | 1.00× | **2.49×** | `true` |
-| Qwen3-235B-style (`64/4`, `H=4096`, `I=12288`, QK-Norm, `kv_dup=2`) | 1 | **1,001.28** | 1,016.38 | 2,214.11 | **1.02×** | **2.21×** | `true` |
-| Qwen3-235B-style (`64/4`, `H=4096`, `I=12288`, QK-Norm, `kv_dup=2`) | 8 | **1,086.85** | 1,115.23 | 2,549.46 | **1.03×** | **2.35×** | `true` |
-
-*Notes:* Dense BF16 70B compute dominates single-layer latency (`~2.5 ms`); collective latency savings are largest on quantized MXFP4/NVFP4/MoE decode steps. `uma_vs_nccl_max_diff` (`0.0625–0.25` on large unnormalized BF16 projections) reflects FP32 (`uma_rdma`) vs BF16 (`NCCL`) reduction precision; `argmax_match` is `true` across all 4 cases.
+| Llama-3-70B (`64/8`, `H=8192`, `I=28672`) | 1 | **2,609.47** | 2,789.81 | 7,349.97 | **1.07×** | **2.82×** | `true` |
+| Llama-3-70B (`64/8`, `H=8192`, `I=28672`) | 8 | **3,036.85** | 3,061.33 | 8,279.25 | **1.01×** | **2.73×** | `true` |
+| Qwen3-235B-style (`64/4`, `H=4096`, `I=12288`, QK-Norm, `kv_dup=2`) | 1 | **988.34** | 1,119.04 | 2,276.38 | **1.13×** | **2.30×** | `true` |
+| Qwen3-235B-style (`64/4`, `H=4096`, `I=12288`, QK-Norm, `kv_dup=2`) | 8 | **1,075.73** | 1,107.12 | 2,655.33 | **1.03×** | **2.47×** | `true` |
 
 ---
 
 ## Single-Node Validation Status (Standalone GB10, `SM121`, CUDA `13.4` / `PyTorch 2.14.1+cu130`)
 
 ### Test Suite & Hardware Probes
-- **`pytest -q` (`v0.3.0`):** `53 passed` on macOS CPU; `56 passed` on GB10 CPU (`CUDA_VISIBLE_DEVICES=""`, including `ibverbs` ABI `static_assert` + `dlopen` + new `vllm_real_integration` tests; `v0.2.0` full CUDA+UMA run was `187 passed` on standalone GB10 prior to live services occupying unified memory); real `vllm 0.30.0` `VllmConfig` `TP=3` pre-verification confirmed (fails unhooked on `8 % 3 != 0`; passes with `flex_tp` across `none`/`fp8`/`modelopt` aligning MLP to `3`/`384`/`48`).
+- **`pytest -v` (`v0.4.0`):** `211 passed` on live GB10 (`SM121`, CUDA `13.5`, `vLLM 0.35.0rc1`) including `vec128`, misaligned slices, odd `reduce_scatter` chunks, CUDA Graph `32×` ring-wrap, `ibverbs` ABI `static_assert`, live `mlx5` UMA MR probe, `VocabParallelEmbedding` `lcm(pad, tp)` padding, spawned-worker geometry recovery, and real `VllmConfig` `TP=3` `none`/`fp8` checks.
 - **`vllm-spark-tp doctor --tp 3 --check-vllm`:** Verified on GB10 (`vLLM integration: v0.30.0`, `rdma_hook=True`, `flex_hook=True`).
 - **`csrc/ibverbs_abi.h`:** 100% `static_assert` match against system `<infiniband/verbs.h>` (`aarch64` LP64)
 - **Live `mlx5` UMA MR probe (`rocep1s0f0`):** `ok: true`, `lkey/rkey: 23301`, **`relaxed_ordering: true`**, `qp_created: true`, `max_inline_data: 316`
@@ -172,7 +211,7 @@ uv run --no-project --with matplotlib --with numpy python scripts/generate_chart
 |---|---|---|
 | `VLLM_SPARK_TP_RDMA` | `1` | Enable `uma_rdma` `CudaCommunicator` hook |
 | `VLLM_SPARK_TP_FLEX` | `1` | Enable `flex_tp` `ModelConfig` & linear loader hooks |
-| `VLLM_SPARK_TP_RDMA_MAX_BYTES` | `2097152` (`TP=2`) / `1048576` (`TP>=3`) | Max tensor bytes routed through `uma_rdma` (matches RoCEv2 crossover) |
+| `VLLM_SPARK_TP_RDMA_MAX_BYTES` | `4194304` (`TP=2`) / `2097152` (`TP=3`) / `1048576` (`TP>=4`) | Max tensor bytes routed through `uma_rdma` (matches `v0.4.0` RoCEv2 crossover) |
 | `VLLM_SPARK_TP_HCA_MAP` | unset | Explicit per-rank peer HCA map (`0:hcaA,hcaB;1:hcaC,hcaD;2:hcaE,hcaF`) |
 | `NCCL_IB_HCA` / `NCCL_IB_GID_INDEX` | unset / auto (`3`) | Standard allow/deny/`=`-exact HCA filter and RoCEv2 IPv4 GID index |
 | `VLLM_SPARK_TP_SINGLE_CTA_BYTES` | `16384` | Single-CTA vs multi-CTA dispatch threshold for `uma_rdma` kernels |
@@ -322,7 +361,7 @@ Metrics recorded from `vllm bench serve`: TTFT, TPOT / ITL, decode tokens/s per 
 2. ~~`vllm-spark-tp doctor` CLI + multi-layer quantized (`BF16`, `FP8` block-128, `NVFP4` E2M1 block-16) `Flex-TP` logit-parity tests + hero benchmark chart.~~ *(Done in `v0.2.0`.)*
 3. ~~Real `vllm 0.30.0` `VllmConfig` pre-verification ordering (`model_arch_config` refresh), `weight_loader_v2` FP8 block-128 / NVFP4 packed & unit-scale padding, `doctor --check-vllm`, and `benchmarks/bench_vllm_serve_flex_tp.py`.~~ *(Done in `v0.3.0`.)*
 4. Multi-rail striping for `N=2` large payloads (`> 1 MiB`).
-5. Live multi-node `vllm serve` checkpoint benchmark JSONs on 3× GB10. Driver: [`benchmarks/bench_vllm_serve_e2e.py`](benchmarks/bench_vllm_serve_e2e.py) (run on the cluster; commit measured receipts under `results/` when you have them).
+5. ~~Live multi-node `vllm serve` checkpoint benchmark JSONs on 3× GB10.~~ *(Done in `v0.4.0` — see `Qwen/Qwen3-8B-FP8` `TP=3` and `TP=2` E2E tables above.)*
 
 ---
 

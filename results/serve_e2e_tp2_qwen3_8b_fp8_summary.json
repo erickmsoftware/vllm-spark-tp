@@ -1,0 +1,384 @@
+{
+  "timestamp_utc": "2026-12-30T10:01:04.618194+00:00",
+  "mode": "vllm_serve_e2e_summary",
+  "model": "Qwen/Qwen3-8B-FP8",
+  "tp": 2,
+  "nodes": [
+    "rank-0",
+    "rank-1"
+  ],
+  "plugin_version": "0.3.0",
+  "plugin_commit": "unknown",
+  "vllm_version": "0.35.0rc1.dev499+gf07ca0633.d20261208",
+  "comparison": [
+    {
+      "concurrency": 1,
+      "ttft_ms_mean": {
+        "plugin": 70.82647243441897,
+        "nccl": 66.47170097494381,
+        "speedup": 0.939
+      },
+      "ttft_ms_median": {
+        "plugin": 74.69544396735728,
+        "nccl": 69.78393555618823,
+        "speedup": 0.934
+      },
+      "ttft_ms_p99": {
+        "plugin": 85.67404035129584,
+        "nccl": 77.38845187239349,
+        "speedup": 0.903
+      },
+      "tpot_ms_mean": {
+        "plugin": 23.770254006101492,
+        "nccl": 24.520172401011454,
+        "speedup": 1.032
+      },
+      "tpot_ms_median": {
+        "plugin": 23.777656456525257,
+        "nccl": 24.501547310867995,
+        "speedup": 1.03
+      },
+      "tpot_ms_p99": {
+        "plugin": 23.812759442165067,
+        "nccl": 24.621025989268446,
+        "speedup": 1.034
+      },
+      "itl_ms_mean": {
+        "plugin": 23.770254006101492,
+        "nccl": 24.520172401011454,
+        "speedup": 1.032
+      },
+      "itl_ms_median": {
+        "plugin": 23.234605963807553,
+        "nccl": 23.97411549463868,
+        "speedup": 1.032
+      },
+      "itl_ms_p99": {
+        "plugin": 28.40315124252811,
+        "nccl": 29.267282442888245,
+        "speedup": 1.03
+      },
+      "decode_tok_per_s_per_user": {
+        "plugin": 42.0694,
+        "nccl": 40.7827,
+        "speedup": 1.032
+      },
+      "output_throughput_tok_per_s": {
+        "plugin": 41.42494281878126,
+        "nccl": 40.24121706602862,
+        "speedup": 1.029
+      },
+      "prefill_throughput_tok_per_s": {
+        "plugin": 165.6998,
+        "nccl": 160.9649,
+        "speedup": 1.029
+      },
+      "total_token_throughput_tok_per_s": {
+        "plugin": 207.1247140939063,
+        "nccl": 201.2060853301431,
+        "speedup": 1.029
+      },
+      "request_throughput": {
+        "plugin": 0.3236323657717286,
+        "nccl": 0.3143845083283486,
+        "speedup": 1.029
+      }
+    },
+    {
+      "concurrency": 2,
+      "ttft_ms_mean": {
+        "plugin": 74.43651330686407,
+        "nccl": 77.83230399945751,
+        "speedup": 1.046
+      },
+      "ttft_ms_median": {
+        "plugin": 76.62466098554432,
+        "nccl": 79.26705956924707,
+        "speedup": 1.034
+      },
+      "ttft_ms_p99": {
+        "plugin": 83.38211002876052,
+        "nccl": 92.04481837339699,
+        "speedup": 1.104
+      },
+      "tpot_ms_mean": {
+        "plugin": 23.406490614920976,
+        "nccl": 24.05625345619321,
+        "speedup": 1.028
+      },
+      "tpot_ms_median": {
+        "plugin": 23.410013516151206,
+        "nccl": 24.049243917248734,
+        "speedup": 1.027
+      },
+      "tpot_ms_p99": {
+        "plugin": 23.466954313660423,
+        "nccl": 24.14971604070619,
+        "speedup": 1.029
+      },
+      "itl_ms_mean": {
+        "plugin": 23.40649061492098,
+        "nccl": 24.05625345619321,
+        "speedup": 1.028
+      },
+      "itl_ms_median": {
+        "plugin": 22.859276446979493,
+        "nccl": 23.505903547629714,
+        "speedup": 1.028
+      },
+      "itl_ms_p99": {
+        "plugin": 28.136688935337588,
+        "nccl": 28.962334112729874,
+        "speedup": 1.029
+      },
+      "decode_tok_per_s_per_user": {
+        "plugin": 42.7232,
+        "nccl": 41.5692,
+        "speedup": 1.028
+      },
+      "output_throughput_tok_per_s": {
+        "plugin": 83.96569139149726,
+        "nccl": 81.65995468452667,
+        "speedup": 1.028
+      },
+      "prefill_throughput_tok_per_s": {
+        "plugin": 335.8628,
+        "nccl": 326.6398,
+        "speedup": 1.028
+      },
+      "total_token_throughput_tok_per_s": {
+        "plugin": 419.82845695748625,
+        "nccl": 408.29977342263334,
+        "speedup": 1.028
+      },
+      "request_throughput": {
+        "plugin": 0.6559819639960723,
+        "nccl": 0.6379683959728646,
+        "speedup": 1.028
+      }
+    },
+    {
+      "concurrency": 4,
+      "ttft_ms_mean": {
+        "plugin": 86.99558259468176,
+        "nccl": 88.50020327736274,
+        "speedup": 1.017
+      },
+      "ttft_ms_median": {
+        "plugin": 89.98111356049776,
+        "nccl": 90.43599496362731,
+        "speedup": 1.005
+      },
+      "ttft_ms_p99": {
+        "plugin": 99.89866610616446,
+        "nccl": 100.91459559742363,
+        "speedup": 1.01
+      },
+      "tpot_ms_mean": {
+        "plugin": 24.209634581170327,
+        "nccl": 24.733281801601386,
+        "speedup": 1.022
+      },
+      "tpot_ms_median": {
+        "plugin": 24.191383598280673,
+        "nccl": 24.711220571496266,
+        "speedup": 1.021
+      },
+      "tpot_ms_p99": {
+        "plugin": 24.356052997360724,
+        "nccl": 24.89513748649904,
+        "speedup": 1.022
+      },
+      "itl_ms_mean": {
+        "plugin": 24.209634581170324,
+        "nccl": 24.73328180160139,
+        "speedup": 1.022
+      },
+      "itl_ms_median": {
+        "plugin": 23.65058450959623,
+        "nccl": 24.193506978917867,
+        "speedup": 1.023
+      },
+      "itl_ms_p99": {
+        "plugin": 29.085722834570333,
+        "nccl": 29.616467618616298,
+        "speedup": 1.018
+      },
+      "decode_tok_per_s_per_user": {
+        "plugin": 41.3059,
+        "nccl": 40.4314,
+        "speedup": 1.022
+      },
+      "output_throughput_tok_per_s": {
+        "plugin": 161.85055482992507,
+        "nccl": 158.4466036896988,
+        "speedup": 1.021
+      },
+      "prefill_throughput_tok_per_s": {
+        "plugin": 647.4022,
+        "nccl": 633.7864,
+        "speedup": 1.021
+      },
+      "total_token_throughput_tok_per_s": {
+        "plugin": 809.2527741496253,
+        "nccl": 792.233018448494,
+        "speedup": 1.021
+      },
+      "request_throughput": {
+        "plugin": 1.2644574596087896,
+        "nccl": 1.237864091325772,
+        "speedup": 1.021
+      }
+    },
+    {
+      "concurrency": 8,
+      "ttft_ms_mean": {
+        "plugin": 105.33864974058815,
+        "nccl": 110.15284032328054,
+        "speedup": 1.046
+      },
+      "ttft_ms_median": {
+        "plugin": 114.40332554047927,
+        "nccl": 113.79561049398035,
+        "speedup": 0.995
+      },
+      "ttft_ms_p99": {
+        "plugin": 123.49513902561739,
+        "nccl": 120.53643038030714,
+        "speedup": 0.976
+      },
+      "tpot_ms_mean": {
+        "plugin": 25.53683906281069,
+        "nccl": 25.912164529222,
+        "speedup": 1.015
+      },
+      "tpot_ms_median": {
+        "plugin": 25.456625684971122,
+        "nccl": 25.867291393425813,
+        "speedup": 1.016
+      },
+      "tpot_ms_p99": {
+        "plugin": 25.872942472947393,
+        "nccl": 26.22885397404403,
+        "speedup": 1.014
+      },
+      "itl_ms_mean": {
+        "plugin": 25.53683906281069,
+        "nccl": 25.912164529222,
+        "speedup": 1.015
+      },
+      "itl_ms_median": {
+        "plugin": 24.946926976554096,
+        "nccl": 25.380041042808443,
+        "speedup": 1.017
+      },
+      "itl_ms_p99": {
+        "plugin": 30.800158759811893,
+        "nccl": 31.083497521467507,
+        "speedup": 1.009
+      },
+      "decode_tok_per_s_per_user": {
+        "plugin": 39.1591,
+        "nccl": 38.5919,
+        "speedup": 1.015
+      },
+      "output_throughput_tok_per_s": {
+        "plugin": 305.55742217017007,
+        "nccl": 300.9060843688422,
+        "speedup": 1.015
+      },
+      "prefill_throughput_tok_per_s": {
+        "plugin": 1222.2297,
+        "nccl": 1203.6243,
+        "speedup": 1.015
+      },
+      "total_token_throughput_tok_per_s": {
+        "plugin": 1527.7871108508502,
+        "nccl": 1504.530421844211,
+        "speedup": 1.015
+      },
+      "request_throughput": {
+        "plugin": 2.3871673607044537,
+        "nccl": 2.3508287841315796,
+        "speedup": 1.015
+      }
+    },
+    {
+      "concurrency": 16,
+      "ttft_ms_mean": {
+        "plugin": 169.99802641294082,
+        "nccl": 164.5695299266663,
+        "speedup": 0.968
+      },
+      "ttft_ms_median": {
+        "plugin": 175.61893298989162,
+        "nccl": 168.62948902416974,
+        "speedup": 0.96
+      },
+      "ttft_ms_p99": {
+        "plugin": 181.6593568585813,
+        "nccl": 176.96606323122978,
+        "speedup": 0.974
+      },
+      "tpot_ms_mean": {
+        "plugin": 27.829654839772807,
+        "nccl": 28.436728118622984,
+        "speedup": 1.022
+      },
+      "tpot_ms_median": {
+        "plugin": 27.789466763666912,
+        "nccl": 28.40092260249355,
+        "speedup": 1.022
+      },
+      "tpot_ms_p99": {
+        "plugin": 28.496905775771907,
+        "nccl": 28.997406664920426,
+        "speedup": 1.018
+      },
+      "itl_ms_mean": {
+        "plugin": 27.829654839772807,
+        "nccl": 28.436728118622984,
+        "speedup": 1.022
+      },
+      "itl_ms_median": {
+        "plugin": 27.357826940715313,
+        "nccl": 27.938149985857308,
+        "speedup": 1.021
+      },
+      "itl_ms_p99": {
+        "plugin": 32.726490380009636,
+        "nccl": 34.18361879652366,
+        "speedup": 1.045
+      },
+      "decode_tok_per_s_per_user": {
+        "plugin": 35.9329,
+        "nccl": 35.1658,
+        "speedup": 1.022
+      },
+      "output_throughput_tok_per_s": {
+        "plugin": 552.3650500625272,
+        "nccl": 541.8154002334227,
+        "speedup": 1.019
+      },
+      "prefill_throughput_tok_per_s": {
+        "plugin": 2209.4602,
+        "nccl": 2167.2616,
+        "speedup": 1.019
+      },
+      "total_token_throughput_tok_per_s": {
+        "plugin": 2761.825250312636,
+        "nccl": 2709.0770011671134,
+        "speedup": 1.019
+      },
+      "request_throughput": {
+        "plugin": 4.315351953613494,
+        "nccl": 4.232932814323615,
+        "speedup": 1.019
+      }
+    }
+  ],
+  "speedup_definition": {
+    "latency": "nccl / plugin (TTFT, TPOT, ITL); >1 means plugin is faster",
+    "throughput": "plugin / nccl; >1 means plugin is faster"
+  }
+}
