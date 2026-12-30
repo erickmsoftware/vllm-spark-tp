@@ -197,8 +197,8 @@ def build_run_env(cfg: Mapping[str, Any], *, plugin_on: bool) -> dict[str, str]:
     tp = int(cfg["tp"])
     hca_infos: list[dict[str, Any]] = []
     if cfg.get("hca"):
-        for name in str(cfg["hca"]).split(","):
-            hca = name.strip()
+        for name in str(cfg["hca"]).lstrip("=^").split(","):
+            hca = name.strip().split(":", 1)[0].strip()
             if hca:
                 hca_infos.append(
                     {"name": hca, "active": True, "gid_index": int(cfg.get("gid_index") or 3)}

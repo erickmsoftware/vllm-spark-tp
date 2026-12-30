@@ -423,7 +423,8 @@ __global__ __launch_bounds__(kBlockThreads) void uma_all_reduce_kernel(
   const uint8_t* recv_slot = recv_base + slot * (static_cast<size_t>(N) * slot_bytes);
   constexpr uint64_t kVec = VecReduceTraits<T>::kVec;
   const bool vec16 = ((reinterpret_cast<uintptr_t>(input) |
-                       reinterpret_cast<uintptr_t>(output)) & 15u) == 0u;
+                       reinterpret_cast<uintptr_t>(output) |
+                       static_cast<uintptr_t>(slot_bytes)) & 15u) == 0u;
   uint64_t tail_start = 0;
   if (vec16) {
     const uint64_t nvecs = numel / kVec;
@@ -503,6 +504,7 @@ __global__ __launch_bounds__(kBlockThreads) void uma_reduce_scatter_kernel(
   constexpr uint64_t kVec = VecReduceTraits<T>::kVec;
   const bool vec16 = ((reinterpret_cast<uintptr_t>(input + self_off) |
                        reinterpret_cast<uintptr_t>(output) |
+                       static_cast<uintptr_t>(slot_bytes) |
                        static_cast<uintptr_t>(self_off * sizeof(T))) & 15u) == 0u;
   uint64_t tail_start = 0;
   if (vec16) {

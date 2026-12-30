@@ -236,6 +236,9 @@ class RdmaMeshTransport {
     if (static_cast<int>(peer_hcas.size()) < world_size - 1) {
       throw std::invalid_argument("peer_hcas must specify one HCA per peer");
     }
+    if (slot_bytes == 0 || (slot_bytes % 64) != 0) {
+      throw std::invalid_argument("slot_bytes must be positive and 64-byte aligned");
+    }
 
     ctl_mem_ = std::make_unique<MappedRegion>(sizeof(UmaControlBlock));
     send_mem_ = std::make_unique<MappedRegion>(kNumSlots * slot_bytes_);

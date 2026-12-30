@@ -201,3 +201,56 @@ def test_cuda_graph_capture_and_32_ring_wrap_replays(world_size: int) -> None:
             assert torch.equal(static_out[0], ref_t), f"step={step}: value mismatch"
     finally:
         mesh.destroy()
+
+
+@pytest.mark.parametrize("world_size", [2, 3, 4])
+def test_misaligned_slices_and_odd_reduce_scatter_0ulp(world_size: int) -> None:
+    _require_cuda()
+    ext = load_extension()
+    mesh = ext.LocalMeshHandle(world_size, 512 * 1024)
+    try:
+        gen = torch.Generator(device="cuda").manual_seed(3141 + world_size)
+        # Non-16B-aligned BF16 slices (2-byte offset from tensor base).
+        numel = 4099
+        in_backing = [
+            torch.randn(numel + 1, generator=gen, device="cuda", dtype=torch.bfloat16)
+            for _ in range(world_size)
+        ]
+        out_backing = [
+            torch.empty(numel + 1, device="cuda", dtype=torch.bfloat16) for _ in range(world_size)
+        ]
+        inputs = [t[1:] for t in in_backing]
+        outputs = [t[1:] for t in out_backing]
+        assert all(t.data_ptr() % 16 != 0 for t in inputs)
+        assert all(t.data_ptr() % 16 != 0 for t in outputs)
+
+        _run_multi_stream(world_size, lambda r: mesh.all_reduce_into(r, inputs[r], outputs[r]))
+        ref = sum((t.float() for t in inputs), torch.zeros(numel, device="cuda")).to(torch.bfloat16)
+        assert len({_sha256(o) for o in outputs}) == 1
+        for o in outputs:
+            assert torch.equal(o, ref)
+
+        # Odd reduce_scatter chunk sizes (including non-16B-aligned self_off).
+        for chunk in (37, 4099):
+            total = chunk * world_size
+            rs_in_backing = [
+                torch.randn(total + 1, generator=gen, device="cuda", dtype=torch.bfloat16)
+                for _ in range(world_size)
+            ]
+            rs_out_backing = [
+                torch.empty(chunk + 1, device="cuda", dtype=torch.bfloat16)
+                for _ in range(world_size)
+            ]
+            rs_in = [t[1:] for t in rs_in_backing]
+            rs_out = [t[1:] for t in rs_out_backing]
+            _run_multi_stream(
+                world_size,
+                lambda r, _i=rs_in, _o=rs_out: mesh.reduce_scatter_into(r, _i[r], _o[r]),
+            )
+            for r in range(world_size):
+                rs_ref = torch.zeros(chunk, device="cuda", dtype=torch.float32)
+                for s in range(world_size):
+                    rs_ref = rs_ref + rs_in[s][r * chunk : (r + 1) * chunk].float()
+                assert torch.equal(rs_out[r], rs_ref.to(torch.bfloat16))
+    finally:
+        mesh.destroy()

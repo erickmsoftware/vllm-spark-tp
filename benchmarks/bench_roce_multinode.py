@@ -128,6 +128,9 @@ def _run_collective_mode(
     warmup: int,
     iters: int,
     out_path: Path,
+    *,
+    include_rs_ag: bool = True,
+    keep_hostname: bool = False,
 ) -> None:
     max_bytes = max(sizes)
     max_bytes = ((max_bytes + 63) // 64) * 64
@@ -137,6 +140,8 @@ def _run_collective_mode(
 
     stream = torch.cuda.Stream()
     rows: list[dict[str, Any]] = []
+    rs_rows: list[dict[str, Any]] = []
+    ag_rows: list[dict[str, Any]] = []
     try:
         for nbytes in sizes:
             numel = nbytes // 2  # BF16
@@ -163,14 +168,16 @@ def _run_collective_mode(
             # Verify all_gather & reduce_scatter once per size (<= max_bytes // world_size).
             ag_ok = True
             rs_ok = True
-            if nbytes * world_size <= max_bytes and numel % world_size == 0:
+            ag_eligible = nbytes * world_size <= max_bytes
+            if ag_eligible:
                 ag_out = torch.empty((world_size, numel), device="cuda", dtype=torch.bfloat16)
                 with torch.cuda.stream(stream):
                     mesh.all_gather_into(inp, ag_out)
                 torch.cuda.synchronize()
                 ag_ref = [torch.empty_like(inp) for _ in range(world_size)]
                 dist.all_gather(ag_ref, inp)
-                ag_ok = bool(torch.equal(ag_out, torch.stack(ag_ref, dim=0)))
+                ag_ref_t = torch.stack(ag_ref, dim=0)
+                ag_ok = bool(torch.equal(ag_out, ag_ref_t))
 
                 rs_in = inp.repeat(world_size).contiguous()
                 rs_out = torch.empty(numel, device="cuda", dtype=torch.bfloat16)
@@ -178,6 +185,92 @@ def _run_collective_mode(
                     mesh.reduce_scatter_into(rs_in, rs_out)
                 torch.cuda.synchronize()
                 rs_ok = bool(torch.equal(rs_out, ref_bf16))
+
+                if include_rs_ag:
+                    nccl_ag_out = torch.empty(
+                        (world_size, numel), device="cuda", dtype=torch.bfloat16
+                    )
+                    dist.barrier(group=cpu_group)
+                    ag_uma_med, ag_uma_p95 = _bench_cuda_graph_fn(
+                        lambda _i=inp, _o=ag_out: mesh.all_gather_into(_i, _o),
+                        warmup,
+                        iters,
+                        stream,
+                    )
+                    dist.barrier(group=cpu_group)
+
+                    def _nccl_ag(_i: torch.Tensor = inp, _o: torch.Tensor = nccl_ag_out) -> None:
+                        dist.all_gather_into_tensor(_o, _i)
+
+                    ag_nccl_med, ag_nccl_p95 = _bench_cuda_graph_fn(_nccl_ag, warmup, iters, stream)
+                    ag_graph_ok = bool(torch.equal(ag_out, ag_ref_t))
+                    ag_ok = ag_ok and ag_graph_ok
+                    ag_rows.append(
+                        {
+                            "shard_bytes": nbytes,
+                            "total_bytes": nbytes * world_size,
+                            "dtype": "bfloat16",
+                            "uma_rdma_med_us": ag_uma_med,
+                            "uma_rdma_p95_us": ag_uma_p95,
+                            "nccl_med_us": ag_nccl_med,
+                            "nccl_p95_us": ag_nccl_p95,
+                            "speedup_vs_nccl": round(ag_nccl_med / ag_uma_med, 3)
+                            if ag_uma_med > 0
+                            else 0.0,
+                            "matches_ref": ag_graph_ok,
+                        }
+                    )
+
+                    nccl_rs_out = torch.empty(numel, device="cuda", dtype=torch.bfloat16)
+                    dist.barrier(group=cpu_group)
+                    rs_uma_med, rs_uma_p95 = _bench_cuda_graph_fn(
+                        lambda _i=rs_in, _o=rs_out: mesh.reduce_scatter_into(_i, _o),
+                        warmup,
+                        iters,
+                        stream,
+                    )
+                    dist.barrier(group=cpu_group)
+
+                    def _nccl_rs(_i: torch.Tensor = rs_in, _o: torch.Tensor = nccl_rs_out) -> None:
+                        dist.reduce_scatter_tensor(_o, _i, op=dist.ReduceOp.SUM)
+
+                    rs_nccl_med, rs_nccl_p95 = _bench_cuda_graph_fn(_nccl_rs, warmup, iters, stream)
+                    rs_graph_ok = bool(torch.equal(rs_out, ref_bf16))
+                    rs_hash = _sha256(rs_out)
+                    rs_hashes: list[str] = [""] * world_size
+                    dist.all_gather_object(rs_hashes, rs_hash, group=cpu_group)
+                    rs_0ulp = len(set(rs_hashes)) == 1
+                    rs_ok = rs_ok and rs_graph_ok
+                    rs_rows.append(
+                        {
+                            "shard_bytes": nbytes,
+                            "total_bytes": nbytes * world_size,
+                            "dtype": "bfloat16",
+                            "uma_rdma_med_us": rs_uma_med,
+                            "uma_rdma_p95_us": rs_uma_p95,
+                            "nccl_med_us": rs_nccl_med,
+                            "nccl_p95_us": rs_nccl_p95,
+                            "speedup_vs_nccl": round(rs_nccl_med / rs_uma_med, 3)
+                            if rs_uma_med > 0
+                            else 0.0,
+                            "matches_fp32_ref": rs_graph_ok,
+                            "rank_0ulp_identical": rs_0ulp,
+                        }
+                    )
+                    if rank == 0:
+                        print(
+                            f"[TP={world_size} AG {nbytes:>7d}B/rank] "
+                            f"uma={ag_uma_med:6.2f} us | nccl={ag_nccl_med:6.2f} us | "
+                            f"speedup={ag_nccl_med / ag_uma_med:.2f}x | ok={ag_graph_ok}",
+                            flush=True,
+                        )
+                        print(
+                            f"[TP={world_size} RS {nbytes:>7d}B/rank] "
+                            f"uma={rs_uma_med:6.2f} us | nccl={rs_nccl_med:6.2f} us | "
+                            f"speedup={rs_nccl_med / rs_uma_med:.2f}x | "
+                            f"ref={rs_graph_ok} 0ulp={rs_0ulp}",
+                            flush=True,
+                        )
 
             # Benchmark CUDA Graph replay: uma_rdma vs NCCL.
             dist.barrier(group=cpu_group)
@@ -221,17 +314,18 @@ def _run_collective_mode(
                 )
 
         if rank == 0:
-            payload = {
+            payload: dict[str, Any] = {
                 "timestamp_utc": datetime.now(UTC).isoformat(),
                 "mode": f"multinode_roce_tp{world_size}_collective",
                 "world_size": world_size,
                 "single_cta_threshold_bytes": int(
                     os.getenv("VLLM_SPARK_TP_SINGLE_CTA_BYTES", "16384")
                 ),
+                "max_ctas": int(os.getenv("VLLM_SPARK_TP_MAX_CTAS", "8")),
                 "gid_index": gid_index,
                 "cpu_core_rank0": cpu_core,
                 "rank_peer_hcas": all_hcas,
-                "hostname": socket.gethostname(),
+                "hostname": socket.gethostname() if keep_hostname else "gb10-node",
                 "torch_version": torch.__version__,
                 "cuda_version": torch.version.cuda,
                 "warmup": warmup,
@@ -239,6 +333,9 @@ def _run_collective_mode(
                 "telemetry": _gpu_telemetry(),
                 "all_reduce_cuda_graph": rows,
             }
+            if include_rs_ag:
+                payload["all_gather_cuda_graph"] = ag_rows
+                payload["reduce_scatter_cuda_graph"] = rs_rows
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps(payload, indent=2) + "\n")
             print(f"Wrote {out_path}", flush=True)
@@ -533,6 +630,17 @@ def main() -> None:
     parser.add_argument("--warmup", type=int, default=30)
     parser.add_argument("--iters", type=int, default=200)
     parser.add_argument("--sizes", default="4096,20480,65536,163840,1048576,4194304")
+    parser.add_argument(
+        "--include-rs-ag",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Also benchmark reduce_scatter and all_gather CUDA graphs.",
+    )
+    parser.add_argument(
+        "--keep-hostname",
+        action="store_true",
+        help="Write raw hostname into output JSON instead of sanitized 'gb10-node'.",
+    )
     args = parser.parse_args()
 
     rank = int(os.environ["RANK"])
@@ -544,7 +652,15 @@ def main() -> None:
         if args.mode == "collective":
             sizes = [int(s.strip()) for s in args.sizes.split(",") if s.strip()]
             _run_collective_mode(
-                rank, world_size, cpu_group, sizes, args.warmup, args.iters, args.out
+                rank,
+                world_size,
+                cpu_group,
+                sizes,
+                args.warmup,
+                args.iters,
+                args.out,
+                include_rs_ag=args.include_rs_ag,
+                keep_hostname=args.keep_hostname,
             )
         else:
             _run_flex_layer_mode(rank, world_size, cpu_group, args.warmup, args.iters, args.out)
