@@ -8,6 +8,7 @@ from typing import Any
 import torch
 
 from .communicator import UmaRdmaCommunicator
+from .dtype_policy import fallback_all_gather, fallback_reduction
 
 logger = logging.getLogger(__name__)
 
@@ -27,13 +28,13 @@ def wrap_sglang_coordinator_cls(cls: type[Any]) -> bool:
         comm: UmaRdmaCommunicator | None = getattr(self, "uma_rdma_comm", None)
         if comm is not None and comm.supports_all_reduce(input_):
             return comm.all_reduce(input_)
-        return orig_all_reduce(self, input_)
+        return fallback_reduction(self, orig_all_reduce, input_)
 
     def wrapped_all_gather(self: Any, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         comm: UmaRdmaCommunicator | None = getattr(self, "uma_rdma_comm", None)
         if comm is not None and comm.supports_all_gather(input_):
             return comm.all_gather(input_, dim=dim)
-        return orig_all_gather(self, input_, dim=dim)
+        return fallback_all_gather(self, orig_all_gather, input_, dim=dim)
 
     cls.all_reduce = wrapped_all_reduce
     cls.all_gather = wrapped_all_gather
@@ -44,7 +45,7 @@ def wrap_sglang_coordinator_cls(cls: type[Any]) -> bool:
             comm: UmaRdmaCommunicator | None = getattr(self, "uma_rdma_comm", None)
             if comm is not None and comm.supports_reduce_scatter(input_, dim=dim):
                 return comm.reduce_scatter(input_, dim=dim)
-            return orig_reduce_scatter(self, input_, dim=dim)
+            return fallback_reduction(self, orig_reduce_scatter, input_, dim=dim)
 
         cls.reduce_scatter = wrapped_reduce_scatter
 

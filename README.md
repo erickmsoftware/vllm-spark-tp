@@ -178,6 +178,8 @@ uv run --no-project --with matplotlib --with numpy python scripts/generate_chart
 | `VLLM_SPARK_TP_SINGLE_CTA_BYTES` | `16384` | Single-CTA vs multi-CTA dispatch threshold for `uma_rdma` kernels |
 | `VLLM_SPARK_TP_CUDA_ARCH` | auto | Override CUDA arch flag (defaults to detected `sm_XXa`) |
 
+The plugin hooks never hand PyNCCL or the RDMA kernels a dtype those backends cannot run. Copy-only collectives (`all_gather` / `all_gatherv`) bitcast unsupported types such as `torch.uint32` onto a same-width PyNCCL type; reductions fall back to vLLM's `torch.distributed` path. `VLLM_DISABLE_PYNCCL=1` is not required for DeepSeek-V4.1-Flash or other checkpoints that all-gather `uint32` tensors during weight load.
+
 ---
 
 ## End-to-end serving benchmark (plugin vs NCCL)
