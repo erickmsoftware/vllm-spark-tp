@@ -11,6 +11,8 @@ No custom vLLM fork required: both modules register through `vllm.general_plugin
 
 ![Live 3-Node GB10 200G RoCEv2 & Flex-TP Benchmarks](results/roce_triangle_bench.png)
 
+**Serving note:** in a DeepSeek-V4.1-Flash TP=3 test on December 29, 2026, the plugin tied NCCL end to end (single user: plugin 40.18 and 39.00 tok/s, NCCL 39.25 tok/s). See [DeepSeek-V4.1-Flash serving result vs NCCL](#deepseek-v41-flash-serving-result-vs-nccl-tp3).
+
 ---
 
 ## Why This Exists
@@ -46,6 +48,47 @@ vllm.general_plugins ("spark_tp" -> vllm_spark_tp.plugin:register)
 - `kNumSlots = 8` ring in `cudaHostAllocMapped` unified memory with a device-side `dev_seq` counter so CUDA Graph replays advance slots with zero host intervention.
 - Grace (`aarch64`) + Blackwell (`SM121`) coherence: `__threadfence_system()` + `st.release.sys.global.u64` doorbell publish, `ld.acquire.sys.global.u64` completion poll, and `ld.global.cv.*` cache-bypassing reads for peer shards (including odd non-16B byte tails in `all_gather`).
 - Fixed `r = 0..N-1` FP32 accumulation ensures identical SHA-256 bit patterns on every rank.
+
+---
+
+## DeepSeek-V4.1-Flash serving result vs NCCL (TP=3)
+
+On DeepSeek-V4.1-Flash served across three GB10 nodes, the plugin **tied NCCL end to end**. The clear win in this comparison was latency for small messages in standalone collective benchmarks.
+
+Serving test from December 29, 2026 (Pacific time): TP=3, random prompts of 512 input tokens, 128 output tokens per request, concurrency 1, 64 requests per run, no failed requests.
+
+| Run | Output tok/s |
+|---|---:|
+| NCCL | 39.25 |
+| Plugin, first rerun | 40.18 |
+| Plugin, second rerun | 39.00 |
+
+The two plugin runs were +2.4% and −0.7% relative to NCCL.
+
+Earlier the same evening, a sweep with 16 requests per concurrency level gave the following output throughput (tok/s):
+
+| Concurrency | Plugin | NCCL |
+|---:|---:|---:|
+| 1 | 21.47 | 38.00 |
+| 2 | 67.39 | 63.00 |
+| 4 | 89.80 | 94.33 |
+| 8 | 132.13 | 127.61 |
+| 16 | 183.74 | 178.86 |
+
+The plugin was much slower at concurrency 1 in that first sweep; the single-user reruns above did not repeat that result. At concurrency 2–16, the plugin was slower at 4 and slightly faster at 2, 8 and 16. Each level was measured once.
+
+Standalone BF16 `all_reduce`, CUDA graph replay, median latency, archived December 28, 2026 measurements:
+
+| Nodes | Message size | Plugin (µs) | Tuned NCCL (µs) | NCCL / plugin |
+|---|---:|---:|---:|---:|
+| TP=2 | 4 KiB | 13.44 | 57.82 | 4.30× |
+| TP=3 | 4 KiB | 15.30 | 70.78 | 4.63× |
+| TP=2 | 4 MiB | 823.30 | 438.51 | 0.53× |
+| TP=3 | 4 MiB | 1,148.51 | 709.31 | 0.62× |
+
+At 4 KiB the plugin was 4.3–4.6× faster. At 4 MiB it was slower than NCCL on both setups. The newer v0.4.0 microbenchmarks in this README also show the plugin slower at 4 MiB on TP=3 (736.16 vs 702.06 µs).
+
+These DeepSeek results apply to the model and plugin version tested on December 29, before the v0.4.0 release. They are separate from the Qwen3-8B-FP8 results reported for v0.4.0. Benchmark your own model before expecting a serving speedup.
 
 ---
 
