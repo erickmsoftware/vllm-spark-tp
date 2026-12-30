@@ -77,7 +77,9 @@ def default_config() -> dict[str, Any]:
         "master_addr": "",
         "iface": "",
         "hca": "",
+        "hca_map": "",
         "gid_index": 3,
+        "sanitize_receipts": True,
         "port": 8000,
         "master_port": 29501,
         "host": "0.0.0.0",
@@ -167,8 +169,12 @@ def collect_environment(cfg: Mapping[str, Any], run_env: Mapping[str, str]) -> d
         )
         if key in run_env
     }
+    sanitize = bool(cfg.get("sanitize_receipts", True))
+    raw_nodes = list(cfg["nodes"])
+    nodes = [f"rank-{i}" for i in range(len(raw_nodes))] if sanitize else raw_nodes
+    hostname = "rank-0" if sanitize else socket.gethostname()
     return {
-        "hostname": socket.gethostname(),
+        "hostname": hostname,
         "plugin_version": PLUGIN_VERSION,
         "plugin_commit": _git_commit(),
         "vllm_version": _optional_version("vllm"),
@@ -178,7 +184,7 @@ def collect_environment(cfg: Mapping[str, Any], run_env: Mapping[str, str]) -> d
         "model": cfg["model"],
         "quantization": cfg["quantization"],
         "tp": cfg["tp"],
-        "nodes": list(cfg["nodes"]),
+        "nodes": nodes,
         "iface": cfg["iface"],
         "hca": cfg["hca"],
         "nccl_env": nccl_env,
@@ -206,6 +212,8 @@ def build_run_env(cfg: Mapping[str, Any], *, plugin_on: bool) -> dict[str, str]:
     env["NCCL_IB_GID_INDEX"] = str(cfg.get("gid_index") or env.get("NCCL_IB_GID_INDEX") or 3)
     if cfg.get("hca"):
         env["NCCL_IB_HCA"] = str(cfg["hca"])
+    if cfg.get("hca_map"):
+        env["VLLM_SPARK_TP_HCA_MAP"] = str(cfg["hca_map"])
     if cfg.get("iface"):
         env["NCCL_SOCKET_IFNAME"] = str(cfg["iface"])
         env["GLOO_SOCKET_IFNAME"] = str(cfg["iface"])
@@ -530,7 +538,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Examples:\n"
             "  python benchmarks/bench_vllm_serve_e2e.py --dry-run --tp 3 "
-            "--nodes gx10-1,gx10-2,gx10-3\n"
+            "--nodes node0,node1,node2\n"
             "  python benchmarks/bench_vllm_serve_e2e.py --config "
             "benchmarks/serve_e2e.example.json --launch-mode ssh\n"
         ),
@@ -545,7 +553,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--master-addr", default=None)
     parser.add_argument("--iface", default=None, help="Socket netdev, e.g. enp1s0f0np0.")
     parser.add_argument("--hca", default=None, help="NCCL_IB_HCA list, e.g. rocep1s0f0,rocep1s0f1.")
+    parser.add_argument(
+        "--hca-map",
+        default=None,
+        help=(
+            "Explicit VLLM_SPARK_TP_HCA_MAP for switchless triangles "
+            "(e.g. '0:hcaA,hcaB;1:hcaC,hcaD;2:hcaE,hcaF')."
+        ),
+    )
     parser.add_argument("--gid-index", type=int, default=None)
+    parser.add_argument(
+        "--keep-hostnames",
+        action="store_true",
+        help="Write raw hostnames/nodes into receipts instead of sanitized rank-0..N labels.",
+    )
     parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--master-port", type=int, default=None)
     parser.add_argument("--input-len", type=int, default=None)
@@ -624,6 +645,7 @@ def resolve_config(argv: Sequence[str] | None = None) -> dict[str, Any]:
         "master_addr": args.master_addr,
         "iface": args.iface,
         "hca": args.hca,
+        "hca_map": args.hca_map,
         "gid_index": args.gid_index,
         "port": args.port,
         "master_port": args.master_port,
@@ -648,6 +670,8 @@ def resolve_config(argv: Sequence[str] | None = None) -> dict[str, Any]:
         overlay["enforce_eager"] = True
     if args.disable_flex_on_baseline:
         overlay["keep_flex_on_baseline"] = False
+    if args.keep_hostnames:
+        overlay["sanitize_receipts"] = False
     if args.serve_extra_args:
         overlay["serve_extra_args"] = shlex.split(args.serve_extra_args)
     if args.plugin == "on":
@@ -748,7 +772,7 @@ def _merged_env(run_env: Mapping[str, str]) -> dict[str, str]:
 def _http_ok(url: str, timeout_s: float = 2.0) -> bool:
     try:
         with urllib.request.urlopen(url, timeout=timeout_s) as resp:
-            return 200 <= int(resp.status) < 500
+            return 200 <= int(resp.status) < 300
     except (urllib.error.URLError, TimeoutError, ValueError):
         return False
 
@@ -817,6 +841,8 @@ class ServeCluster:
                     helper.extend(["--iface", str(self.cfg["iface"])])
                 if self.cfg.get("hca"):
                     helper.extend(["--hca", str(self.cfg["hca"])])
+                if self.cfg.get("hca_map"):
+                    helper.extend(["--hca-map", str(self.cfg["hca_map"])])
                 if self.cfg.get("enforce_eager"):
                     helper.append("--enforce-eager")
                 print("# or:")
@@ -857,14 +883,18 @@ class ServeCluster:
         cmd = build_serve_cmd(self.cfg, node_rank=node_rank)
         workdir = str(self.cfg.get("workdir") or ROOT)
         pidfile = f"/tmp/vllm-spark-tp-e2e-rank{node_rank}.pid"
+        logfile = f"/tmp/vllm-spark-tp-e2e-rank{node_rank}.log"
         exports = " ".join(
             f"{key}={shlex.quote(value)}" for key, value in sorted(self.run_env.items())
         )
-        remote = (
+        inner = (
             f"cd {shlex.quote(workdir)} && "
             f"export {exports} && "
-            f"export PYTHONPATH={shlex.quote(str(ROOT))}${{PYTHONPATH:+:$PYTHONPATH}} && "
-            f"nohup {_shell_join(cmd)} > /tmp/vllm-spark-tp-e2e-rank{node_rank}.log 2>&1 & "
+            f"export PYTHONPATH={shlex.quote(workdir)}${{PYTHONPATH:+:$PYTHONPATH}} && "
+            f"exec {_shell_join(cmd)}"
+        )
+        remote = (
+            f"setsid sh -c {shlex.quote(inner)} > {shlex.quote(logfile)} 2>&1 < /dev/null & "
             f"echo $! > {shlex.quote(pidfile)}"
         )
         ssh_opts = shlex.split(str(self.cfg.get("ssh_opts") or ""))
@@ -899,7 +929,10 @@ class ServeCluster:
         for node, pidfile in self.remote_pidfiles:
             remote = (
                 f"if [ -f {shlex.quote(pidfile)} ]; then "
-                f"kill $(cat {shlex.quote(pidfile)}) 2>/dev/null || true; "
+                f"pgid=$(cat {shlex.quote(pidfile)}); "
+                f'kill -TERM -- "-$pgid" 2>/dev/null || kill -TERM "$pgid" 2>/dev/null || true; '
+                f"sleep 2; "
+                f'kill -KILL -- "-$pgid" 2>/dev/null || kill -KILL "$pgid" 2>/dev/null || true; '
                 f"rm -f {shlex.quote(pidfile)}; fi"
             )
             subprocess.run(
@@ -1053,7 +1086,7 @@ def write_run_receipts(
         "mode": "vllm_serve_e2e_summary",
         "model": cfg["model"],
         "tp": tp,
-        "nodes": list(cfg["nodes"]),
+        "nodes": full["environment"]["nodes"],
         "plugin_version": PLUGIN_VERSION,
         "plugin_commit": _git_commit(),
         "vllm_version": full["environment"]["vllm_version"],

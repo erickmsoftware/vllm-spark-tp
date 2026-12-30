@@ -264,7 +264,7 @@ def test_dry_run_writes_plan_without_invented_serving_numbers(tmp_path: Path) ->
             "--tp",
             "3",
             "--nodes",
-            "gx10-a,gx10-b,gx10-c",
+            "node0,node1,node2",
             "--model",
             "org/fp8-model",
             "--out-dir",
@@ -370,3 +370,93 @@ def test_rejects_tp_node_mismatch() -> None:
     )
     assert proc.returncode != 0
     assert "nodes" in (proc.stderr + proc.stdout).lower()
+
+
+def test_http_ok_accepts_only_2xx(monkeypatch: Any) -> None:
+    mod = _load_mod()
+
+    class _Resp:
+        def __init__(self, status: int) -> None:
+            self.status = status
+
+        def __enter__(self) -> _Resp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", lambda *a, **kw: _Resp(200))
+    assert mod._http_ok("http://127.0.0.1:8000/health") is True
+    monkeypatch.setattr(mod.urllib.request, "urlopen", lambda *a, **kw: _Resp(204))
+    assert mod._http_ok("http://127.0.0.1:8000/health") is True
+    monkeypatch.setattr(mod.urllib.request, "urlopen", lambda *a, **kw: _Resp(404))
+    assert mod._http_ok("http://127.0.0.1:8000/health") is False
+    monkeypatch.setattr(mod.urllib.request, "urlopen", lambda *a, **kw: _Resp(503))
+    assert mod._http_ok("http://127.0.0.1:8000/health") is False
+
+
+def test_hca_map_and_sanitized_receipts() -> None:
+    mod = _load_mod()
+    hca_map = "0:rocep1s0f0,rocep1s0f1;1:rocep1s0f1,rocep1s0f0;2:rocep1s0f0,rocep1s0f1"
+    cfg = mod.resolve_config(
+        [
+            "--tp",
+            "3",
+            "--nodes",
+            "secret-a,secret-b,secret-c",
+            "--hca-map",
+            hca_map,
+        ]
+    )
+    env_on = mod.build_run_env(cfg, plugin_on=True)
+    assert env_on["VLLM_SPARK_TP_HCA_MAP"] == hca_map
+
+    sanitized = mod.collect_environment(cfg, env_on)
+    assert sanitized["hostname"] == "rank-0"
+    assert sanitized["nodes"] == ["rank-0", "rank-1", "rank-2"]
+    assert "secret-a" not in json.dumps(sanitized)
+
+    cfg_raw = mod.resolve_config(
+        [
+            "--tp",
+            "3",
+            "--nodes",
+            "secret-a,secret-b,secret-c",
+            "--keep-hostnames",
+        ]
+    )
+    unsanitized = mod.collect_environment(cfg_raw, env_on)
+    assert unsanitized["nodes"] == ["secret-a", "secret-b", "secret-c"]
+
+
+def test_start_remote_uses_workdir_pythonpath_and_setsid(monkeypatch: Any, tmp_path: Path) -> None:
+    mod = _load_mod()
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> None:
+        calls.append(cmd)
+
+    monkeypatch.setattr(mod.subprocess, "run", _fake_run)
+    cfg = mod.default_config()
+    cfg.update(
+        {
+            "tp": 2,
+            "nodes": ["node0", "node1"],
+            "master_addr": "node0",
+            "workdir": "/remote/custom/vllm-spark-tp",
+        }
+    )
+    env = mod.build_run_env(cfg, plugin_on=True)
+    cluster = mod.ServeCluster(cfg, env, tmp_path / "logs")
+    cluster._start_remote(node="node1", node_rank=1)
+    assert len(calls) == 1
+    remote_script = calls[0][-1]
+    assert "setsid sh -c" in remote_script
+    assert "PYTHONPATH=/remote/custom/vllm-spark-tp" in remote_script
+    assert str(mod.ROOT) not in remote_script
+
+    cluster.stop()
+    assert len(calls) == 2
+    stop_script = calls[1][-1]
+    assert "kill -TERM --" in stop_script
+    assert "kill -KILL --" in stop_script
