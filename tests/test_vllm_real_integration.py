@@ -360,3 +360,45 @@ def test_vocab_parallel_embedding_lcm_padding_hook() -> None:
     FakeVocab(151936, 4096)
 
     assert seen == [192, 192, 64, 64]
+
+
+def test_weight_loader_recovers_geom_from_current_vllm_config(monkeypatch) -> None:
+    import sys
+    import types
+
+    geom = compute_flex_tp_geometry(
+        num_q_heads=32,
+        num_kv_heads=8,
+        head_dim=128,
+        intermediate_size=12288,
+        tp_size=3,
+        quant_block_size=128,
+    )
+    hf_cfg = types.SimpleNamespace(_spark_flex_tp_geom=geom)
+    vllm_cfg = types.SimpleNamespace(
+        model_config=types.SimpleNamespace(hf_config=hf_cfg, hf_text_config=hf_cfg)
+    )
+    fake_vllm_config = types.ModuleType("vllm.config")
+    fake_vllm_config.get_current_vllm_config = lambda: vllm_cfg  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "vllm.config", fake_vllm_config)
+
+    got_shapes: list[tuple[int, ...]] = []
+
+    class SpawnedQKV:
+        def weight_loader_v2(self, param, w, shard_id=None):
+            got_shapes.append(tuple(w.shape))
+
+    class DummyMrg:
+        pass
+
+    class DummyRow:
+        pass
+
+    set_active_geometry(None)
+    try:
+        assert wrap_linear_weight_loaders(SpawnedQKV, DummyMrg, DummyRow)
+        SpawnedQKV().weight_loader_v2(None, torch.zeros(1024, 16), "k")
+        assert got_shapes == [(1152, 16)]
+        assert get_active_geometry() is geom
+    finally:
+        set_active_geometry(None)

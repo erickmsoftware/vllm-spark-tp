@@ -387,7 +387,27 @@ def wrap_linear_weight_loaders(
         return False
 
     def _resolve_geom(layer: Any) -> FlexTPGeometry | None:
-        return getattr(layer, "_spark_flex_tp_geom", None) or _ACTIVE_GEOMETRY
+        geom = getattr(layer, "_spark_flex_tp_geom", None) or _ACTIVE_GEOMETRY
+        if geom is not None:
+            return geom
+        # Spawned worker processes unpickle VllmConfig without re-running __post_init__,
+        # so recover the attached FlexTPGeometry from vLLM's current config context.
+        try:
+            from vllm.config import get_current_vllm_config
+
+            vllm_cfg = get_current_vllm_config()
+            model_cfg = getattr(vllm_cfg, "model_config", None)
+            for cfg in (
+                getattr(model_cfg, "hf_config", None),
+                getattr(model_cfg, "hf_text_config", None),
+            ):
+                cand = getattr(cfg, "_spark_flex_tp_geom", None)
+                if cand is not None:
+                    set_active_geometry(cand)
+                    return cand
+        except Exception:
+            pass
+        return None
 
     for attr_name in ("weight_loader", "weight_loader_v2"):
         if hasattr(qkv_cls, attr_name):
