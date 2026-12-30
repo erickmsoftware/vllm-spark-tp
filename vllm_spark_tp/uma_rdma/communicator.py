@@ -10,6 +10,7 @@ from typing import Any
 
 import torch
 
+from .dtype_policy import rdma_supports_all_gather_dtype, rdma_supports_reduce_dtype
 from .native import load_extension
 from .topology import (
     detect_high_freq_cores,
@@ -21,16 +22,6 @@ from .topology import (
 )
 
 logger = logging.getLogger(__name__)
-
-_SUPPORTED_AR_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
-_SUPPORTED_AG_DTYPES = (
-    torch.bfloat16,
-    torch.float16,
-    torch.float32,
-    torch.int32,
-    torch.int64,
-    torch.uint8,
-)
 
 
 def default_max_bytes_for_world_size(world_size: int) -> int:
@@ -172,7 +163,7 @@ class UmaRdmaCommunicator:
     def supports_all_reduce(self, tensor: torch.Tensor) -> bool:
         if self.disabled or not tensor.is_cuda or tensor.numel() == 0:
             return False
-        if tensor.dtype not in _SUPPORTED_AR_DTYPES:
+        if not rdma_supports_reduce_dtype(tensor.dtype):
             return False
         if not tensor.is_contiguous():
             return False
@@ -181,7 +172,7 @@ class UmaRdmaCommunicator:
     def supports_all_gather(self, tensor: torch.Tensor) -> bool:
         if self.disabled or not tensor.is_cuda or tensor.numel() == 0:
             return False
-        if tensor.dtype not in _SUPPORTED_AG_DTYPES:
+        if not rdma_supports_all_gather_dtype(tensor.dtype):
             return False
         if not tensor.is_contiguous():
             return False
@@ -195,7 +186,7 @@ class UmaRdmaCommunicator:
     ) -> bool:
         if self.disabled or not tensor.is_cuda or tensor.numel() == 0:
             return False
-        if tensor.dtype not in _SUPPORTED_AR_DTYPES:
+        if not rdma_supports_reduce_dtype(tensor.dtype):
             return False
         if sizes is not None and not all(s == sizes[0] for s in sizes):
             return False

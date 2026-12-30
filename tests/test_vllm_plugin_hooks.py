@@ -91,6 +91,203 @@ def test_vllm_cuda_communicator_wrapper_and_fallback() -> None:
         assert "destroy" in handle.calls
 
 
+class _FakePynccl:
+    def __init__(self) -> None:
+        self.disabled = False
+
+
+def _pynccl_reject_unsupported(dtype: torch.dtype) -> None:
+    """Mirror vLLM PyNCCL `from_torch`: uint32 and friends raise."""
+    supported = {
+        torch.int8,
+        torch.uint8,
+        torch.int32,
+        torch.int64,
+        torch.float16,
+        torch.float32,
+        torch.float64,
+        torch.bfloat16,
+    }
+    if dtype not in supported:
+        raise ValueError(
+            f"Unsupported dtype {dtype}: should be one of "
+            "int8, uint8, int32, int64, float16, float32, float64, bfloat16, float8e4m3."
+        )
+
+
+def test_dtype_policy_rdma_and_pynccl_allowlists() -> None:
+    from vllm_spark_tp.uma_rdma.dtype_policy import (
+        copy_view_dtype,
+        pynccl_supports_dtype,
+        rdma_supports_all_gather_dtype,
+        rdma_supports_reduce_dtype,
+    )
+
+    assert rdma_supports_reduce_dtype(torch.bfloat16) is True
+    assert rdma_supports_reduce_dtype(torch.uint32) is False
+    # All-gather kernels copy bytes, so uint32 is legal on the RDMA path.
+    assert rdma_supports_all_gather_dtype(torch.uint32) is True
+    assert rdma_supports_all_gather_dtype(torch.bool) is True
+
+    assert pynccl_supports_dtype(torch.int32) is True
+    assert pynccl_supports_dtype(torch.uint8) is True
+    assert pynccl_supports_dtype(torch.uint32) is False
+    assert pynccl_supports_dtype(torch.uint64) is False
+    assert copy_view_dtype(torch.uint32) == torch.int32
+    assert copy_view_dtype(torch.uint64) == torch.int64
+    assert copy_view_dtype(torch.bfloat16) is None
+
+
+def test_uint32_all_gather_does_not_reach_pynccl() -> None:
+    class FakeCudaComm:
+        def __init__(self) -> None:
+            self.world_size = 3
+            self.rank_in_group = 0
+            self.unique_name = "tp:0"
+            self.device = torch.device("cpu")
+            self.cpu_group = None
+            self.pynccl_comm = _FakePynccl()
+            self.seen_dtypes: list[torch.dtype] = []
+
+        def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
+            return input_
+
+        def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+            if not self.pynccl_comm.disabled:
+                _pynccl_reject_unsupported(input_.dtype)
+            self.seen_dtypes.append(input_.dtype)
+            gather_dim = dim if dim >= 0 else dim + input_.dim()
+            return torch.cat([input_, input_, input_], dim=gather_dim)
+
+        def reduce_scatter(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+            return input_
+
+        def all_gatherv(
+            self,
+            input_: torch.Tensor,
+            dim: int = 0,
+            sizes: list[int] | None = None,
+        ) -> torch.Tensor:
+            if not self.pynccl_comm.disabled:
+                _pynccl_reject_unsupported(input_.dtype)
+            self.seen_dtypes.append(input_.dtype)
+            return torch.cat([input_, input_, input_], dim=dim)
+
+    assert wrap_cuda_communicator_cls(FakeCudaComm) is True
+    comm = FakeCudaComm()
+    src = torch.tensor([1, 2**31 + 5, 7], dtype=torch.uint32)
+    out = comm.all_gather(src, dim=0)
+    assert out.dtype == torch.uint32
+    assert torch.equal(out[:3], src)
+    # Fallback must not hand uint32 to the PyNCCL-backed original method.
+    assert torch.uint32 not in comm.seen_dtypes
+    assert comm.seen_dtypes == [torch.int32]
+
+    comm.seen_dtypes.clear()
+    out_v = comm.all_gatherv(src, dim=0)
+    assert out_v.dtype == torch.uint32
+    assert torch.equal(out_v[:3], src)
+    assert torch.uint32 not in comm.seen_dtypes
+
+
+def test_uint32_all_reduce_and_reduce_scatter_skip_pynccl() -> None:
+    class FakeCudaComm:
+        def __init__(self) -> None:
+            self.world_size = 3
+            self.rank_in_group = 0
+            self.unique_name = "tp:0"
+            self.device = torch.device("cpu")
+            self.cpu_group = None
+            self.pynccl_comm = _FakePynccl()
+            self.fallback_calls: list[str] = []
+
+        def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
+            if not self.pynccl_comm.disabled:
+                _pynccl_reject_unsupported(input_.dtype)
+            self.fallback_calls.append("ar")
+            return input_.clone()
+
+        def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+            return input_
+
+        def reduce_scatter(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+            if not self.pynccl_comm.disabled:
+                _pynccl_reject_unsupported(input_.dtype)
+            self.fallback_calls.append("rs")
+            return input_
+
+        def _reduce_scatterv(
+            self,
+            input_: torch.Tensor,
+            dim: int,
+            sizes: list[int] | None,
+            output: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            if not self.pynccl_comm.disabled:
+                _pynccl_reject_unsupported(input_.dtype)
+            self.fallback_calls.append("rsv")
+            return input_
+
+    assert wrap_cuda_communicator_cls(FakeCudaComm) is True
+    comm = FakeCudaComm()
+    src = torch.tensor([1, 2, 3], dtype=torch.uint32)
+    # Reductions must not bitcast uint32 to int32; they skip PyNCCL instead.
+    assert torch.equal(comm.all_reduce(src), src)
+    assert torch.equal(comm.reduce_scatter(src, dim=0), src)
+    assert torch.equal(comm._reduce_scatterv(src, 0, None), src)
+    assert comm.fallback_calls == ["ar", "rs", "rsv"]
+    assert comm.pynccl_comm.disabled is False
+
+
+def test_rdma_all_gather_accepts_uint32_when_eligible() -> None:
+    comm = UmaRdmaCommunicator(
+        rank=0,
+        world_size=3,
+        device=torch.device("cpu"),
+        max_bytes=4096,
+        handle=_DummyHandle(),
+    )
+    # CPU tensors stay ineligible; dtype policy itself must accept uint32.
+    from vllm_spark_tp.uma_rdma.dtype_policy import rdma_supports_all_gather_dtype
+
+    t = torch.ones(4, dtype=torch.uint32)
+    assert rdma_supports_all_gather_dtype(t.dtype) is True
+    assert comm.supports_all_gather(t) is False  # not CUDA
+    assert comm.supports_all_reduce(t) is False
+
+
+def test_sglang_uint32_all_gather_does_not_reach_pynccl() -> None:
+    class FakeSglangCoord:
+        def __init__(self) -> None:
+            self.pynccl_comm = _FakePynccl()
+            self.seen_dtypes: list[torch.dtype] = []
+
+        def all_reduce(self, x: torch.Tensor) -> torch.Tensor:
+            if not self.pynccl_comm.disabled:
+                _pynccl_reject_unsupported(x.dtype)
+            return x
+
+        def all_gather(self, x: torch.Tensor, dim: int = -1) -> torch.Tensor:
+            if not self.pynccl_comm.disabled:
+                _pynccl_reject_unsupported(x.dtype)
+            self.seen_dtypes.append(x.dtype)
+            return x
+
+        def reduce_scatter(self, x: torch.Tensor, dim: int = -1) -> torch.Tensor:
+            if not self.pynccl_comm.disabled:
+                _pynccl_reject_unsupported(x.dtype)
+            return x
+
+    assert wrap_sglang_coordinator_cls(FakeSglangCoord) is True
+    coord = FakeSglangCoord()
+    src = torch.tensor([9, 2**32 - 1], dtype=torch.uint32)
+    out = coord.all_gather(src, dim=0)
+    assert out.dtype == torch.uint32
+    assert torch.equal(out, src)
+    assert coord.seen_dtypes == [torch.int32]
+    assert torch.equal(coord.all_reduce(src), src)
+
+
 def test_sglang_coordinator_wrapper_idempotent() -> None:
     class FakeSglangCoord:
         def all_reduce(self, x: torch.Tensor) -> torch.Tensor:
