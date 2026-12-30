@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import logging
+import math
 from typing import Any
 
 import torch
@@ -452,6 +454,54 @@ def wrap_linear_weight_loaders(
     return True
 
 
+def wrap_vocab_parallel_embedding_cls(
+    vocab_cls: type[Any],
+    tp_world_size_fn: Any | None = None,
+) -> bool:
+    """Wrap VocabParallelEmbedding.__init__ idempotently to align padding_size to lcm(pad, tp)."""
+    if getattr(vocab_cls, "_spark_flex_tp_vocab_wrapped", False):
+        return False
+
+    orig_init = vocab_cls.__init__
+    sig = inspect.signature(orig_init)
+
+    def _resolve_tp_size(bound_args: dict[str, Any]) -> int:
+        if bound_args.get("disable_tp", False):
+            return 1
+        pg = bound_args.get("parallel_group")
+        if pg is not None:
+            return int(getattr(pg, "world_size", 1))
+        if tp_world_size_fn is not None:
+            return int(tp_world_size_fn())
+        try:
+            from vllm.distributed import get_tensor_model_parallel_world_size
+
+            return int(get_tensor_model_parallel_world_size())
+        except Exception:
+            return 1
+
+    def wrapped_init(self: Any, *args: Any, **kwargs: Any) -> Any:
+        bound = sig.bind(self, *args, **kwargs)
+        bound.apply_defaults()
+        tp_size = _resolve_tp_size(bound.arguments)
+        if tp_size > 1 and "padding_size" in bound.arguments:
+            pad = int(bound.arguments["padding_size"] or 1)
+            new_pad = math.lcm(pad, tp_size)
+            if new_pad != pad:
+                bound.arguments["padding_size"] = new_pad
+                logger.info(
+                    "flex_tp: TP=%d vocab padding_size %d->%d",
+                    tp_size,
+                    pad,
+                    new_pad,
+                )
+        return orig_init(*bound.args, **bound.kwargs)
+
+    vocab_cls.__init__ = wrapped_init
+    vocab_cls._spark_flex_tp_vocab_wrapped = True
+    return True
+
+
 def install() -> bool:
     """Install Flex-TP hooks into vLLM if vLLM is importable."""
     global _INSTALLED
@@ -470,6 +520,13 @@ def install() -> bool:
         from vllm.config import VllmConfig
 
         wrap_vllm_config_cls(VllmConfig)
+    except ImportError:
+        pass
+
+    try:
+        from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
+
+        wrap_vocab_parallel_embedding_cls(VocabParallelEmbedding)
     except ImportError:
         pass
 

@@ -19,6 +19,7 @@ from vllm_spark_tp.flex_tp.vllm_hook import (
     set_active_geometry,
     wrap_linear_weight_loaders,
     wrap_vllm_config_cls,
+    wrap_vocab_parallel_embedding_cls,
 )
 from vllm_spark_tp.flex_tp.weight_pad import (
     pad_block_scale_cols,
@@ -325,3 +326,37 @@ def test_real_vllm_config_tp3_fails_without_hook_and_passes_with_hook(
     )
     assert proc_pass.returncode == 0, proc_pass.stderr + proc_pass.stdout
     assert "OK 12 3 " in proc_pass.stdout
+
+
+def test_vocab_parallel_embedding_lcm_padding_hook() -> None:
+    seen: list[int] = []
+    current_tp = [3]
+
+    class FakeVocab:
+        def __init__(
+            self,
+            num_embeddings: int,
+            embedding_dim: int,
+            params_dtype=None,
+            org_num_embeddings=None,
+            padding_size: int = 64,
+            *,
+            disable_tp: bool = False,
+            parallel_group=None,
+        ) -> None:
+            seen.append(padding_size)
+
+    assert wrap_vocab_parallel_embedding_cls(FakeVocab, tp_world_size_fn=lambda: current_tp[0])
+    assert not wrap_vocab_parallel_embedding_cls(FakeVocab, tp_world_size_fn=lambda: current_tp[0])
+
+    # Default keyword padding_size=64 @ TP=3 -> lcm(64, 3) = 192
+    FakeVocab(151936, 4096)
+    # Positional padding_size=64 (ParallelLMHead style) @ TP=3 -> 192
+    FakeVocab(151936, 4096, None, None, 64)
+    # disable_tp=True -> no bump
+    FakeVocab(151936, 4096, disable_tp=True)
+    # TP=2 -> lcm(64, 2) = 64
+    current_tp[0] = 2
+    FakeVocab(151936, 4096)
+
+    assert seen == [192, 192, 64, 64]
