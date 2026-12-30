@@ -30,7 +30,13 @@ jobs:
             tests/test_flex_tp_quantized_e2e.py \
             tests/test_doctor_cli.py \
             tests/test_vllm_real_integration.py \
+            tests/test_serve_e2e_bench.py \
             -k "not dlopen and not probe_uma_mr and not abi_header and not transformer_equivalence and not fp8_block_scale_flex_tp3"
+      - name: Serving benchmark dry-run (no GPU)
+        run: |
+          PYTHONPATH=. .venv/bin/python benchmarks/bench_vllm_serve_e2e.py \
+            --dry-run --tp 3 --nodes node0,node1,node2 \
+            --out-dir /tmp/serve-e2e-dry-run
       - name: Install package & verify CLI entry point
         run: |
           uv pip install --no-deps -e .
